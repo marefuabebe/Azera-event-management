@@ -1,8 +1,25 @@
 const { prisma } = require('../config/prisma');
+const config = require('../config/env');
 const { sendSuccess, AppError } = require('../utils/response');
 const { ROLES } = require('../config/roles');
 const BookingWorkflowService = require('../services/bookingWorkflowService');
-const BookingExpiryScheduler = require('../services/bookingExpiryScheduler');
+const {
+  calculateInstallmentAmounts,
+  dedupeVerifiedPayments,
+  formatAzraReceiptNumber,
+  selectBookingContract,
+  shouldIncludeSandboxPayments
+} = require('../services/paymentInstallmentRules');
+
+const isEligibleAssignedTaskBooking = (booking, today) => {
+  if (!booking || !['CONFIRMED', 'PREPARATION', 'IN_PROGRESS'].includes(booking.status)) return false;
+  if (['CANCELLED', 'COMPLETED'].includes(booking.eventStatus)) return false;
+  const eventDate = booking.preferredDate ? new Date(booking.preferredDate) : null;
+  const isUpcoming = eventDate && !Number.isNaN(eventDate.getTime()) && eventDate >= today;
+  const isActive = ['PREPARATION', 'IN_PROGRESS'].includes(booking.status) ||
+    ['PREPARING', 'IN_PROGRESS'].includes(booking.eventStatus);
+  return isUpcoming || isActive;
+};
 
 class DashboardController {
   /**
@@ -19,13 +36,13 @@ class DashboardController {
           summary = await DashboardController.getCustomerSummary(user.id);
           break;
         case ROLES.COORDINATOR:
-          summary = await DashboardController.getCoordinatorSummary(user.id);
+          summary = await DashboardController.getCoordinatorSummary(user.id, user.branchId);
           break;
         case ROLES.FINANCE:
-          summary = await DashboardController.getFinanceSummary(user.id);
+          summary = await DashboardController.getFinanceSummary(user.id, user.branchId);
           break;
         case ROLES.STAFF:
-          summary = await DashboardController.getStaffSummary(user.id);
+          summary = await DashboardController.getStaffSummary(user.id, user.branchId);
           break;
         case ROLES.ADMIN_DIRECTOR:
           summary = await DashboardController.getAdminSummary(user.id);
@@ -57,13 +74,22 @@ class DashboardController {
           package: true,
           quotations: { orderBy: { version: 'desc' }, take: 1 },
           contracts: { orderBy: { version: 'desc' }, take: 1 },
-          payments: { orderBy: { createdAt: 'desc' } },
+          payments: {
+            where: { environment: { not: 'TEST' } },
+            orderBy: { createdAt: 'desc' }
+          },
           milestones: { orderBy: { targetDate: 'asc' } }
         },
         orderBy: { preferredDate: 'asc' }
       }),
       prisma.payment.findMany({
-        where: { submittedById: customerId },
+        where: {
+          environment: { not: 'TEST' },
+          OR: [
+            { submittedById: customerId },
+            { booking: { customerId } }
+          ]
+        },
         orderBy: { createdAt: 'desc' }
       }),
       prisma.consultationAppointment.findMany({
@@ -84,6 +110,12 @@ class DashboardController {
     const pendingRequests = bookings.filter((b) =>
       ['REQUESTED', 'UNDER_REVIEW', 'NEEDS_INFORMATION', 'QUOTATION_SENT'].includes(b.status)
     );
+    const now = new Date();
+    const upcomingEvents = bookings.filter((booking) =>
+      ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS'].includes(booking.status) &&
+      booking.preferredDate &&
+      new Date(booking.preferredDate) >= now
+    );
 
     let totalPaid = 0;
     let pendingPaymentAmount = 0;
@@ -98,6 +130,7 @@ class DashboardController {
       metrics: {
         totalBookings: bookings.length,
         activeEvents: activeBookings.length,
+        upcomingEvents: upcomingEvents.length,
         completedEvents: completedBookings.length,
         pendingRequests: pendingRequests.length,
         totalPaidETB: totalPaid,
@@ -111,9 +144,9 @@ class DashboardController {
     };
   }
 
-  static async getCoordinatorSummary(coordinatorId) {
+  static async getCoordinatorSummary(coordinatorId, branchId) {
     const now = new Date();
-    await BookingExpiryScheduler.processExpiredBookings({ now }).catch(() => {});
+    const branchWhere = branchId ? { branchId } : { branchId: null };
 
     // 1. Fetch real database counts concurrently
     const [
@@ -126,25 +159,44 @@ class DashboardController {
       tasksInProgressCount,
       tasksOverdueCount
     ] = await Promise.all([
-      prisma.booking.count({ where: { status: 'REQUESTED' } }),
-      prisma.booking.count({ where: { status: { in: ['UNDER_REVIEW', 'NEEDS_INFORMATION'] } } }),
+      prisma.booking.count({ where: { status: 'REQUESTED', ...branchWhere } }),
+      prisma.booking.count({ where: { status: { in: ['UNDER_REVIEW', 'NEEDS_INFORMATION'] }, ...branchWhere } }),
       prisma.consultationAppointment.count({
         where: {
           status: { in: ['SCHEDULED', 'CONFIRMED'] },
+          booking: branchWhere,
           scheduledStartTime: { gte: now }
         }
       }),
-      prisma.quotation.count({ where: { status: 'SENT' } }),
-      prisma.contract.count({ where: { status: { in: ['SENT', 'PARTIALLY_SIGNED'] } } }),
+      prisma.quotation.count({ where: { status: 'SENT', booking: branchWhere } }),
+      prisma.contract.count({
+        where: {
+          booking: branchWhere,
+          status: {
+            in: [
+              'AWAITING_AZRA_SIGNATURE',
+              'PREPARED',
+              'COMPANY_SIGNED',
+              'AWAITING_CUSTOMER_SIGNATURE',
+              'AWAITING_VERIFICATION',
+              'SENT',
+              'PARTIALLY_SIGNED',
+              'PENDING_SIGNATURES'
+            ]
+          }
+        }
+      }),
       prisma.booking.count({
         where: {
+          ...branchWhere,
           status: { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS'] },
           preferredDate: { gte: now }
         }
       }),
-      prisma.staffTask.count({ where: { status: 'IN_PROGRESS' } }),
+      prisma.staffTask.count({ where: { status: 'IN_PROGRESS', booking: branchWhere } }),
       prisma.staffTask.count({
         where: {
+          booking: branchWhere,
           status: { in: ['PENDING', 'IN_PROGRESS', 'BLOCKED'] },
           dueDate: { lt: now }
         }
@@ -165,7 +217,8 @@ class DashboardController {
       // Section 1: Recent Booking Requests (Incoming & Under Review)
       prisma.booking.findMany({
         where: {
-          status: { in: ['REQUESTED', 'UNDER_REVIEW', 'NEEDS_INFORMATION', 'CHANGES_REQUESTED', 'QUOTATION_IN_PROGRESS'] }
+          status: { in: ['REQUESTED', 'UNDER_REVIEW', 'NEEDS_INFORMATION', 'CHANGES_REQUESTED', 'QUOTATION_IN_PROGRESS'] },
+          ...branchWhere
         },
         include: {
           customer: { select: { id: true, fullName: true, email: true, phone: true, profile: true } },
@@ -180,6 +233,7 @@ class DashboardController {
       prisma.consultationAppointment.findMany({
         where: {
           status: { in: ['SCHEDULED', 'CONFIRMED', 'REQUESTED'] },
+          booking: branchWhere,
           scheduledStartTime: { gte: new Date(now.getTime() - 24 * 3600 * 1000) }
         },
         include: {
@@ -193,6 +247,7 @@ class DashboardController {
       prisma.booking.findMany({
         where: {
           status: { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS'] },
+          ...branchWhere,
           preferredDate: { gte: new Date(now.getTime() - 24 * 3600 * 1000) }
         },
         include: {
@@ -206,7 +261,10 @@ class DashboardController {
       }),
       // Section 4a: Pending Quotations
       prisma.quotation.findMany({
-        where: { status: { in: ['SENT', 'DRAFT', 'CHANGE_REQUESTED'] } },
+        where: {
+          status: { in: ['SENT', 'DRAFT', 'CHANGE_REQUESTED'] },
+          booking: branchWhere
+        },
         include: {
           booking: {
             select: {
@@ -223,7 +281,21 @@ class DashboardController {
       }),
       // Section 4b: Pending Contracts
       prisma.contract.findMany({
-        where: { status: { in: ['SENT', 'PARTIALLY_SIGNED', 'DRAFT'] } },
+        where: {
+          booking: branchWhere,
+          status: {
+            in: [
+              'AWAITING_AZRA_SIGNATURE',
+              'PREPARED',
+              'COMPANY_SIGNED',
+              'AWAITING_CUSTOMER_SIGNATURE',
+              'AWAITING_VERIFICATION',
+              'SENT',
+              'PARTIALLY_SIGNED',
+              'DRAFT'
+            ]
+          }
+        },
         include: {
           booking: {
             select: {
@@ -231,15 +303,22 @@ class DashboardController {
               reference: true,
               title: true,
               eventType: true,
-              customer: { select: { fullName: true, email: true } }
+              preferredDate: true,
+              isUrgent: true,
+              status: true,
+              isTestBooking: true,
+              customer: { select: { id: true, fullName: true, email: true, phone: true } },
+              payments: { orderBy: { createdAt: 'desc' } },
+              refunds: { where: { status: 'PROCESSED' } }
             }
           }
         },
         orderBy: { createdAt: 'desc' },
-        take: 5
+        take: 12
       }),
       // Section 5: Partner Commitment Status
       prisma.partnerAssignment.findMany({
+        where: { booking: branchWhere },
         include: {
           partner: true,
           booking: { select: { id: true, reference: true, title: true, preferredDate: true } }
@@ -249,6 +328,7 @@ class DashboardController {
       }),
       // Section 6: Staff Task Progress
       prisma.staffTask.findMany({
+        where: { booking: branchWhere },
         include: {
           assignedStaff: { select: { id: true, fullName: true, email: true } },
           booking: { select: { id: true, reference: true, title: true } },
@@ -267,37 +347,54 @@ class DashboardController {
       })
     ]);
 
-    // Format Section 1: Recent Booking Requests
-    const recentBookingRequests = recentBookingRequestsRaw.map((b) => {
-      let attentionTag = 'Needs review';
-      if (b.status === 'NEEDS_INFORMATION') attentionTag = 'Missing details';
-      else if (b.status === 'REQUESTED') attentionTag = 'Check availability';
-      else if (b.status === 'UNDER_REVIEW') attentionTag = 'Under review';
-      else if (b.status === 'QUOTATION_IN_PROGRESS') attentionTag = 'Quotation prep';
+    // Format Section 1: Recent Booking Requests (prioritizing urgent Funeral Support)
+    const recentBookingRequests = recentBookingRequestsRaw
+      .map((b) => {
+        const isFuneral = BookingWorkflowService.isFuneralSupportCategory(b.eventType);
+        const daysUntilEvent = b.preferredDate
+          ? BookingWorkflowService.getDaysUntilEventEAT(b.preferredDate, now)
+          : null;
+        const isUrgent = Boolean(b.isUrgent || (isFuneral && daysUntilEvent !== null && daysUntilEvent < 7));
 
-      return {
-        id: b.id,
-        reference: b.reference,
-        title: b.title,
-        eventType: b.eventType,
-        customerName: b.customer?.fullName || 'Valued Customer',
-        customerPhone: b.customer?.phone || null,
-        customerEmail: b.customer?.email || null,
-        customerAvatar: b.customer?.profile?.avatarUrl || null,
-        guestCount: b.guestCount,
-        budgetEstimate: b.budgetEstimate ? parseFloat(b.budgetEstimate) : null,
-        preferredDate: b.preferredDate,
-        preferredDateFormatted: b.preferredDate
-          ? new Date(b.preferredDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-          : 'Date TBD',
-        location: b.locationName || b.city || 'Addis Ababa',
-        status: b.status,
-        attentionTag,
-        assignedCoordinatorId: b.assignedCoordinatorId,
-        assignedCoordinator: b.assignedCoordinator,
-        createdAt: b.createdAt
-      };
-    });
+        let attentionTag = 'Needs review';
+        if (isUrgent) attentionTag = 'URGENT Funeral Support';
+        else if (b.status === 'NEEDS_INFORMATION') attentionTag = 'Missing details';
+        else if (b.status === 'REQUESTED') attentionTag = 'Check availability';
+        else if (b.status === 'UNDER_REVIEW') attentionTag = 'Under review';
+        else if (b.status === 'QUOTATION_IN_PROGRESS') attentionTag = 'Proposal prep';
+
+        return {
+          id: b.id,
+          reference: b.reference,
+          title: b.title,
+          eventType: b.eventType,
+          isUrgent,
+          daysUntilEvent,
+          customerName: b.customer?.fullName || 'Customer record unavailable',
+          customerPhone: b.customer?.phone || null,
+          customerEmail: b.customer?.email || null,
+          customerAvatar: b.customer?.profile?.avatarUrl || null,
+          guestCount: b.guestCount,
+          budgetEstimate: b.budgetEstimate ? parseFloat(b.budgetEstimate) : null,
+          preferredDate: b.preferredDate,
+          startTime: b.startTime,
+          preferredDateFormatted: b.preferredDate
+            ? new Date(b.preferredDate).toLocaleDateString('en-US', {
+                timeZone: 'Africa/Addis_Ababa',
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric'
+              })
+            : 'Date TBD',
+          location: b.locationName || b.city || null,
+          status: b.status,
+          attentionTag,
+          assignedCoordinatorId: b.assignedCoordinatorId,
+          assignedCoordinator: b.assignedCoordinator,
+          createdAt: b.createdAt
+        };
+      })
+      .sort((a, b) => Number(b.isUrgent) - Number(a.isUrgent));
 
     // Format Section 2: Upcoming Consultations
     const upcomingConsultations = upcomingConsultationsRaw.map((c) => {
@@ -305,22 +402,35 @@ class DashboardController {
       const isToday = now.toDateString() === dt.toDateString();
       const timeStr = dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
       const timeFormatted = isToday ? `Today, ${timeStr}` : dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+      const method = ({
+        OFFICE_MEETING: 'IN_PERSON',
+        VENUE_VISIT: 'IN_PERSON',
+        PHONE_CALL: 'AZRA_VOICE_CALL',
+        VIDEO_CALL: 'AZRA_VIDEO_CALL'
+      })[c.method] || c.method;
+      const meetingType = ({
+        IN_PERSON: 'In-Person Consultation',
+        AZRA_VOICE_CALL: 'AZRA Voice Call',
+        AZRA_VIDEO_CALL: 'AZRA Video Call',
+        AZRA_CHAT: 'AZRA Chat'
+      })[method] || 'Consultation';
+      const isLegacyMeetUrl = typeof c.locationOrLink === 'string'
+        && /^https:\/\/meet\.google\.com\//i.test(c.locationOrLink.trim());
 
       return {
         id: c.id,
         bookingId: c.booking?.id,
         bookingReference: c.booking?.reference,
         bookingTitle: c.booking?.title,
-        customerName: c.customer?.fullName || 'Customer',
+        customerName: c.customer?.fullName || 'Customer record unavailable',
         customerPhone: c.customer?.phone,
         customerAvatar: c.customer?.profile?.avatarUrl,
         topic: c.customerVisibleNotes || `${c.booking?.eventType || 'Event'} Consultation`,
         timeFormatted,
         scheduledStartTime: c.scheduledStartTime,
-        method: c.method,
-        meetingType: c.method === 'VIDEO_CALL' ? 'Google Meet Video Call' : 'In-Person Consultation',
-        meetLink: c.meetLink,
-        location: c.location || (c.method === 'VIDEO_CALL' ? 'Google Meet' : 'Eventora Office, Addis Ababa'),
+        method,
+        meetingType,
+        location: method === 'IN_PERSON' && !isLegacyMeetUrl ? c.locationOrLink : null,
         status: c.status
       };
     });
@@ -329,8 +439,10 @@ class DashboardController {
     const upcomingEvents = upcomingEventsRaw.map((b) => {
       const totalMilestones = b.milestones.length;
       const completedMilestones = b.milestones.filter((m) => m.status === 'COMPLETED').length;
-      const progressPercent = totalMilestones > 0 ? Math.round((completedMilestones / totalMilestones) * 100) : 10;
-      const nextMilestone = b.milestones.find((m) => m.status !== 'COMPLETED')?.title || 'Day-of Event Execution';
+      const progressPercent = totalMilestones > 0
+        ? Math.round((completedMilestones / totalMilestones) * 100)
+        : null;
+      const nextMilestone = b.milestones.find((m) => m.status !== 'COMPLETED')?.title || null;
 
       return {
         id: b.id,
@@ -342,7 +454,7 @@ class DashboardController {
         dateFormatted: b.preferredDate
           ? new Date(b.preferredDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
           : 'TBD',
-        location: b.locationName || 'Addis Ababa Venue',
+        location: b.locationName || null,
         assignedStaffCount: b.staffAssignments.length,
         assignedPartnerCount: b.partnerAssignments.length,
         progressPercent,
@@ -364,26 +476,65 @@ class DashboardController {
       createdAt: q.createdAt
     }));
 
-    const pendingContracts = pendingContractsRaw.map((ct) => ({
-      id: ct.id,
-      bookingId: ct.booking?.id,
-      bookingReference: ct.booking?.reference,
-      bookingTitle: ct.booking?.title,
-      customerName: ct.booking?.customer?.fullName,
-      version: ct.version,
-      status: ct.status,
-      totalAmountETB: parseFloat(ct.totalAmount) || 0,
-      initialPaymentAmountETB: parseFloat(ct.initialPaymentAmount) || 0,
-      createdAt: ct.createdAt
-    }));
+    const pendingContracts = pendingContractsRaw.map((ct) => {
+      const deadlineMeta = BookingWorkflowService.computeContractDeadlineState(ct, now);
+      const installmentAmounts = calculateInstallmentAmounts({
+        contract: ct,
+        payments: ct.booking?.payments || [],
+        refunds: ct.booking?.refunds || [],
+        includeTestPayments: shouldIncludeSandboxPayments(ct.booking)
+      });
+      const paymentDeadline = BookingWorkflowService.getInitialPaymentDeadlineEAT(ct.booking?.preferredDate);
+      const hasPendingDeposit = (ct.booking?.payments || []).some((payment) =>
+        ['INITIAL_50_PERCENT', 'DEPOSIT'].includes(String(payment.paymentType || '').toUpperCase()) &&
+        ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(payment.status)
+      );
+      return {
+        id: ct.id,
+        bookingId: ct.booking?.id,
+        bookingReference: ct.booking?.reference,
+        bookingTitle: ct.booking?.title,
+        eventType: ct.booking?.eventType,
+        preferredDate: ct.booking?.preferredDate,
+        isUrgent: Boolean(ct.booking?.isUrgent),
+        customerName: ct.booking?.customer?.fullName,
+        customerPhone: ct.booking?.customer?.phone || null,
+        customerEmail: ct.booking?.customer?.email || null,
+        version: ct.version,
+        status: ct.status,
+        signingDeadlineAt: deadlineMeta?.signingDeadlineAt || ct.signingDeadlineAt || null,
+        deadlineDayEAT: deadlineMeta?.deadlineDayEAT || null,
+        deadlineStatus: deadlineMeta?.deadlineStatus || ct.deadlineStatus || 'ON_TRACK',
+        isOverdue: Boolean(deadlineMeta?.isOverdue),
+        isDueToday: Boolean(deadlineMeta?.isDueToday),
+        lateSigningExceptionApproved: Boolean(ct.lateSigningExceptionApproved),
+        totalAmountETB: parseFloat(ct.totalAmount) || 0,
+        initialPaymentAmountETB: parseFloat(ct.initialPaymentAmount) || 0,
+        depositPaidETB: installmentAmounts.depositPaid,
+        depositRemainingETB: installmentAmounts.depositRemaining,
+        paymentDeadlineDayEAT: paymentDeadline?.deadlineDayEAT || null,
+        paymentStatus: installmentAmounts.depositRequired > 0 && installmentAmounts.depositRemaining <= 0
+          ? 'VERIFIED'
+          : hasPendingDeposit
+            ? 'PENDING_VERIFICATION'
+            : 'UNPAID',
+        createdAt: ct.createdAt
+      };
+    });
+
+    const urgentRequests = recentBookingRequests.filter((b) => b.isUrgent);
+    const overdueContracts = pendingContracts.filter((ct) => ct.isOverdue);
+    const upcomingContractDeadlines = pendingContracts.filter(
+      (ct) => !ct.isOverdue && ct.deadlineStatus !== 'WAIVED_FUNERAL' && ct.deadlineDayEAT
+    );
 
     // Format Section 5: Partner Commitment Status
     const partnerCommitmentStatus = partnerAssignmentsRaw.map((pa) => ({
       id: pa.id,
-      partnerName: pa.partner?.businessName || 'Specialist Partner',
+      partnerName: pa.partner?.businessName || 'Partner record unavailable',
       serviceCategory: Array.isArray(pa.partner?.serviceCategories) ? pa.partner.serviceCategories[0] : 'Vendor Service',
-      bookingReference: pa.booking?.reference || 'EV-REQ',
-      bookingTitle: pa.booking?.title || 'Celebration',
+      bookingReference: pa.booking?.reference || 'Reference unavailable',
+      bookingTitle: pa.booking?.title || 'Event title unavailable',
       status: pa.status,
       agreedCostETB: pa.agreedCost ? parseFloat(pa.agreedCost) : null,
       depositRequiredETB: pa.depositRequired ? parseFloat(pa.depositRequired) : null,
@@ -418,15 +569,21 @@ class DashboardController {
         contractsPendingSignatureCount,
         confirmedUpcomingEventsCount,
         tasksInProgressCount,
-        tasksOverdueCount
+        tasksOverdueCount,
+        urgentFuneralCount: urgentRequests.length,
+        overdueContractsCount: overdueContracts.length,
+        upcomingDeadlinesCount: upcomingContractDeadlines.length
       },
       sections: {
         recentBookingRequests,
+        urgentRequests,
         upcomingConsultations,
         upcomingEvents,
         pendingQuotationsAndContracts: {
           quotations: pendingQuotations,
-          contracts: pendingContracts
+          contracts: pendingContracts,
+          overdueContracts,
+          upcomingContractDeadlines
         },
         partnerCommitmentStatus,
         staffTaskProgress,
@@ -434,6 +591,7 @@ class DashboardController {
       },
       // Backward-compatibility keys for existing UI consumers
       recentBookingRequests,
+      urgentRequests,
       upcomingConsultations,
       upcomingEvents,
       partnerCommitmentStatus,
@@ -442,9 +600,11 @@ class DashboardController {
     };
   }
 
-  static async getFinanceSummary(userId) {
+  static async getFinanceSummary(userId, branchId) {
+    const branchWhere = branchId ? { branchId } : { branchId: null };
     const [payments, bookings, receipts, refunds] = await Promise.all([
       prisma.payment.findMany({
+        where: { booking: branchWhere },
         include: {
           booking: { select: { id: true, reference: true, title: true, status: true, budgetEstimate: true } },
           submittedBy: { select: { id: true, fullName: true, email: true } },
@@ -453,13 +613,19 @@ class DashboardController {
         orderBy: { createdAt: 'desc' }
       }),
       prisma.booking.findMany({
-        where: { status: { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'] } },
+        where: {
+          ...branchWhere,
+          status: { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'] },
+          contracts: { some: { status: 'SIGNED' } }
+        },
         include: {
+          contracts: { where: { status: 'SIGNED' }, orderBy: { version: 'desc' }, take: 1 },
           payments: { where: { status: 'VERIFIED' } },
-          quotations: { where: { status: 'ACCEPTED' }, take: 1 }
+          refunds: { where: { status: 'PROCESSED' } }
         }
       }),
       prisma.receipt.findMany({
+        where: { booking: branchWhere },
         orderBy: { issuedAt: 'desc' },
         take: 10,
         include: {
@@ -467,35 +633,74 @@ class DashboardController {
         }
       }),
       prisma.refund.findMany({
-        where: { status: 'PENDING' },
+        where: { status: 'PENDING', booking: branchWhere },
         include: { booking: { select: { reference: true, title: true } } }
       })
     ]);
 
+    const adjustments = bookings.length
+      ? await prisma.financialAdjustment.findMany({
+          where: { bookingId: { in: bookings.map((booking) => booking.id) } }
+        })
+      : [];
+
     let totalVerifiedRevenue = 0;
     let pendingVerificationAmount = 0;
+    let testModePendingAmount = 0;
     let testModeRevenue = 0;
     let testModeTransactionsCount = 0;
     const pendingPayments = [];
 
+    const includeSandboxInSummary = config.nodeEnv !== 'production' && config.nodeEnv !== 'test';
     payments.forEach((p) => {
       const amt = parseFloat(p.amount) || 0;
+      const countSandboxAsLive = includeSandboxInSummary || p.environment !== 'TEST';
+      if (p.environment === 'TEST') testModeTransactionsCount += 1;
       if (p.status === 'VERIFIED') {
-        totalVerifiedRevenue += amt;
+        if (!countSandboxAsLive) testModeRevenue += amt;
+        else totalVerifiedRevenue += amt;
       } else if (p.status === 'SUBMITTED' || p.status === 'UNDER_REVIEW') {
-        pendingVerificationAmount += amt;
-        pendingPayments.push(p);
+        if (!countSandboxAsLive) testModePendingAmount += amt;
+        else {
+          pendingVerificationAmount += amt;
+          pendingPayments.push(p);
+        }
       }
     });
 
     let totalOutstandingBalance = 0;
+    let outstandingBookingsCount = 0;
     bookings.forEach((b) => {
-      const agreedTotal = b.quotations[0] ? parseFloat(b.quotations[0].totalAmount) : parseFloat(b.budgetEstimate) || 0;
-      const verifiedPaid = (b.payments || [])
+      const signedContract = selectBookingContract(b.contracts);
+      if (!signedContract) return;
+
+      const contractTotal = parseFloat(signedContract.totalAmount) || 0;
+      const includeBookingSandbox = shouldIncludeSandboxPayments(b);
+      const verifiedPayments = dedupeVerifiedPayments(b.payments || [], {
+        includeTestPayments: includeBookingSandbox
+      });
+      const verifiedPaid = verifiedPayments
         .reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
-      const diff = agreedTotal - verifiedPaid;
-      if (diff > 0) totalOutstandingBalance += diff;
+      const verifiedPaymentIds = new Set(verifiedPayments.map((payment) => payment.id));
+      const refunded = (b.refunds || [])
+        .filter((refund) => refund.status === 'PROCESSED' && verifiedPaymentIds.has(refund.originalPaymentId))
+        .reduce((sum, refund) => sum + (parseFloat(refund.amount) || 0), 0);
+      const bookingAdjustments = adjustments.filter((adjustment) => adjustment.bookingId === b.id);
+      const adjustmentBalance = bookingAdjustments.reduce((sum, adjustment) => {
+        const amount = parseFloat(adjustment.amount) || 0;
+        return sum + (adjustment.adjustmentType === 'DEBIT' ? amount : -amount);
+      }, 0);
+      const outstanding = Math.max(0, contractTotal - verifiedPaid + refunded + adjustmentBalance);
+      if (outstanding > 0) {
+        totalOutstandingBalance += outstanding;
+        outstandingBookingsCount += 1;
+      }
     });
+
+    const formattedReceipts = receipts.map((r) => ({
+      ...r,
+      receiptNumber: formatAzraReceiptNumber(r.receiptNumber)
+    }));
 
     return {
       metrics: {
@@ -504,22 +709,28 @@ class DashboardController {
         totalVerifiedRevenueETB: totalVerifiedRevenue,
         testModeRevenueETB: testModeRevenue,
         testModeCount: testModeTransactionsCount,
-        isTestModeNotice: 'CHAPA TEST MODE EXCLUDED FROM REAL REVENUE',
+        testModePendingETB: testModePendingAmount,
+        isTestModeNotice: null,
         totalOutstandingBalanceETB: totalOutstandingBalance,
-        receiptsIssuedCount: receipts.length,
+        outstandingBookingsCount,
+        receiptsIssuedCount: includeSandboxInSummary
+          ? formattedReceipts.length
+          : formattedReceipts.filter((receipt) => receipt.environment !== 'TEST').length,
+        testModeReceiptsCount: formattedReceipts.filter((receipt) => receipt.environment === 'TEST').length,
         pendingRefundsCount: refunds.length
       },
       pendingPayments,
       recentPayments: payments.slice(0, 15),
-      receipts,
+      receipts: formattedReceipts,
       refunds
     };
   }
 
-  static async getStaffSummary(staffId) {
+  static async getStaffSummary(staffId, branchId) {
+    const branchConstraint = branchId ? { branch: { branchId } } : { branch: { branchId: null } };
     const [assignments, tasks, incidents, notifications] = await Promise.all([
       prisma.staffAssignment.findMany({
-        where: { staffId },
+        where: { staffId, ...branchConstraint },
         include: {
           booking: {
             select: {
@@ -544,7 +755,7 @@ class DashboardController {
         orderBy: { startTime: 'asc' }
       }),
       prisma.staffTask.findMany({
-        where: { assignedStaffId: staffId },
+        where: { assignedStaffId: staffId, booking: branchId ? { branchId } : { branchId: null } },
         include: {
           booking: {
             select: {
@@ -553,7 +764,13 @@ class DashboardController {
               title: true,
               eventType: true,
               preferredDate: true,
+              startTime: true,
+              endTime: true,
               locationName: true,
+              locationAddress: true,
+              city: true,
+              status: true,
+              eventStatus: true,
               assignedCoordinator: { select: { fullName: true } }
             }
           },
@@ -565,7 +782,10 @@ class DashboardController {
         orderBy: [{ priority: 'desc' }, { dueDate: 'asc' }]
       }),
       prisma.incidentReport.findMany({
-        where: { reportedById: staffId },
+        where: {
+          reportedById: staffId,
+          booking: branchId ? { branchId } : { branchId: null }
+        },
         include: {
           task: { select: { id: true, title: true } },
           booking: { select: { id: true, reference: true, title: true } }
@@ -599,10 +819,39 @@ class DashboardController {
       return new Date(t.dueDate) < startOfToday;
     });
 
-    const upcomingEvents = assignments.filter((a) => {
+    const assignedEvents = assignments.filter((a) => {
       const eventTime = a.endTime ? new Date(a.endTime) : (a.startTime ? new Date(a.startTime) : null);
       return eventTime && eventTime >= startOfToday;
     });
+    const assignedBookingIds = new Set(assignedEvents.map((assignment) => assignment.bookingId));
+    const taskBookings = new Map();
+    for (const task of tasks) {
+      const booking = task.booking;
+      if (!booking || assignedBookingIds.has(booking.id) ||
+          !isEligibleAssignedTaskBooking(booking, startOfToday)) continue;
+      const eventDate = booking.preferredDate ? new Date(booking.preferredDate) : null;
+      if (!eventDate || Number.isNaN(eventDate.getTime()) || eventDate < startOfToday) continue;
+      if (!taskBookings.has(booking.id)) taskBookings.set(booking.id, { booking, tasks: [] });
+      taskBookings.get(booking.id).tasks.push(task);
+    }
+    const taskAssignedEvents = Array.from(taskBookings.values()).map(({ booking, tasks: eventTasks }) => ({
+      id: `task-booking-${booking.id}`,
+      bookingId: booking.id,
+      role: 'Task Assignment',
+      status: 'TASK_ASSIGNED',
+      isTaskAssignment: true,
+      startTime: null,
+      endTime: null,
+      location: booking.locationName,
+      booking,
+      tasks: eventTasks
+    }));
+    const upcomingEvents = [...assignedEvents, ...taskAssignedEvents]
+      .sort((a, b) => {
+        const dateA = a.endTime || a.startTime || a.booking?.preferredDate;
+        const dateB = b.endTime || b.startTime || b.booking?.preferredDate;
+        return new Date(dateA) - new Date(dateB);
+      });
 
     const todaysTasks = tasks.filter((t) => {
       if (t.status === 'COMPLETED') return false;

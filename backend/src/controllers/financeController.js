@@ -1,10 +1,55 @@
 const { prisma } = require('../config/prisma');
 const { Prisma } = require('@prisma/client');
+const config = require('../config/env');
 const { sendSuccess, AppError } = require('../utils/response');
 const FinanceService = require('../services/financeService');
 const { ROLES } = require('../config/roles');
 const permissions = require('../config/permissions');
 const emailNotificationService = require('../services/emailNotificationService');
+const {
+  calculateHistoricalReceiptSnapshot,
+  calculateInstallmentAmounts,
+  dedupeVerifiedPayments,
+  DEPOSIT_PAYMENT_TYPE,
+  FINAL_BALANCE_PAYMENT_TYPE,
+  formatAzraReceiptNumber,
+  generateNextAzraReceiptNumber,
+  getReceiptNumberLookupCandidates,
+  isEventCompleted,
+  normalizePaymentType,
+  selectBookingContract,
+  shouldIncludeSandboxPayments
+} = require('../services/paymentInstallmentRules');
+const {
+  resolveReceiptCompanyIdentity,
+  formatReceiptInstallment,
+  formatReceiptNumber,
+  buildReceiptPayload,
+  buildPaymentReceiptPdfBuffer
+} = require('../services/paymentReceiptService');
+
+const calculateReceiptRemainingBalance = (booking, targetPayment = null, targetReceipt = null) => {
+  const contract = selectBookingContract(booking?.contracts || []);
+  if (!contract?.totalAmount) return null;
+
+  if (targetPayment) {
+    return calculateHistoricalReceiptSnapshot({
+      contract,
+      payments: booking?.payments || [],
+      refunds: booking?.refunds || [],
+      targetPayment,
+      targetReceipt,
+      includeTestPayments: shouldIncludeSandboxPayments(booking)
+    }).remainingBalance;
+  }
+
+  return calculateInstallmentAmounts({
+    contract,
+    payments: booking?.payments || [],
+    refunds: booking?.refunds || [],
+    includeTestPayments: shouldIncludeSandboxPayments(booking)
+  }).remainingBalance;
+};
 
 class FinanceController {
   /**
@@ -42,6 +87,15 @@ class FinanceController {
         throw new AppError('Unauthorized: You cannot submit payments for other customers.', 403);
       }
 
+      if (paymentMethod === 'BANK_TRANSFER' && !config.payments.manualBankTransferEnabled) {
+        throw new AppError(
+          'Manual bank transfer submissions are currently unavailable. Please use an enabled online payment method.',
+          503,
+          null,
+          'MANUAL_BANK_TRANSFER_DISABLED'
+        );
+      }
+
       const payment = await FinanceService.submitPayment({
         bookingId,
         amount,
@@ -53,26 +107,40 @@ class FinanceController {
         paymentType
       });
 
-      // Dispatch 6-Actor Category 6 & 8: Payment Submitted (Customer -> Finance) & Verification Required (System -> Finance)
-      prisma.booking.findUnique({
-        where: { id: bookingId },
-        include: {
-          customer: { select: { id: true, fullName: true, email: true, phone: true } },
-          assignedCoordinator: { select: { id: true, fullName: true, email: true, phone: true } }
-        }
-      }).then((booking) => {
-        if (booking) {
-          emailNotificationService.sendPaymentSubmitted({
-            payment,
-            customer: booking.customer || req.user,
-            booking
-          }).catch(() => {});
-          emailNotificationService.sendPaymentVerificationRequired({
-            payment,
-            booking
-          }).catch(() => {});
-        }
-      }).catch(() => {});
+      // Dispatch Payment Submitted emails once (Branch Finance Officers [+ Admin Director if escalated] + Assigned Branch Coordinator)
+      Promise.all([
+        prisma.booking.findUnique({
+          where: { id: bookingId },
+          include: {
+            branch: { select: { id: true, name: true } },
+            customer: { select: { id: true, fullName: true, email: true, phone: true } },
+            assignedCoordinator: { select: { id: true, fullName: true, email: true, phone: true } }
+          }
+        }),
+        prisma.auditLog?.findFirst
+          ? prisma.auditLog
+              .findFirst({
+                where: { entity: 'Payment', entityId: payment.id, action: 'PAYMENT_AMOUNT_REVIEW_REQUIRED' },
+                select: { reason: true, newState: true }
+              })
+              .catch(() => null)
+          : Promise.resolve(null)
+      ])
+        .then(([bookingRecord, amountReviewAudit]) => {
+          if (!bookingRecord) return;
+          const amountReview = amountReviewAudit
+            ? { ...(amountReviewAudit.newState || {}), required: true, reasonText: amountReviewAudit.reason }
+            : null;
+          emailNotificationService
+            .sendPaymentSubmitted({
+              payment,
+              customer: bookingRecord.customer || req.user,
+              booking: bookingRecord,
+              amountReview
+            })
+            .catch(() => {});
+        })
+        .catch(() => {});
 
       return sendSuccess(res, 201, 'Payment submitted successfully for verification.', { payment });
     } catch (err) {
@@ -86,7 +154,8 @@ class FinanceController {
    */
   static async getMyPayments(req, res, next) {
     try {
-      const payments = await prisma.payment.findMany({
+      const [payments, chapaTransactions] = await Promise.all([
+        prisma.payment.findMany({
         where: {
           OR: [
             { submittedById: req.user.id },
@@ -99,16 +168,33 @@ class FinanceController {
               verifiedBy: { select: { id: true, fullName: true, role: true } }
             }
           },
+          chapaTransaction: {
+            select: {
+              id: true,
+              txRef: true,
+              amount: true,
+              currency: true,
+              environment: true,
+              status: true,
+              chapaReference: true,
+              failureReason: true,
+              paymentId: true,
+              verifiedAt: true
+            }
+          },
           receipt: true,
           booking: {
             select: {
               id: true,
               reference: true,
               title: true,
+              branchId: true,
               eventType: true,
               preferredDate: true,
               status: true,
+              eventStatus: true,
               paymentPosition: true,
+              isTestBooking: true,
               contracts: {
                 where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED'] } },
                 select: {
@@ -125,11 +211,33 @@ class FinanceController {
           }
         },
         orderBy: { createdAt: 'desc' }
-      });
+        }),
+        prisma.chapaTransaction.findMany({
+          where: { customerId: req.user.id },
+          select: {
+            id: true,
+            txRef: true,
+            bookingId: true,
+            amount: true,
+            currency: true,
+            paymentType: true,
+            environment: true,
+            status: true,
+            chapaReference: true,
+            failureReason: true,
+            paymentId: true,
+            verifiedAt: true,
+            createdAt: true,
+            booking: { select: { reference: true, title: true } }
+          },
+          orderBy: { createdAt: 'desc' }
+        })
+      ]);
 
       return sendSuccess(res, 200, 'Customer payments retrieved.', {
         count: payments.length,
-        payments
+        payments,
+        chapaTransactions
       });
     } catch (err) {
       next(err);
@@ -148,6 +256,7 @@ class FinanceController {
         paymentType,
         receiptStatus,
         bookingId,
+        branchId,
         search,
         environment,
         startDate,
@@ -159,6 +268,18 @@ class FinanceController {
       } = req.query;
 
       const where = {};
+      if (!req.user) {
+        if (config.nodeEnv !== 'test') {
+          throw new AppError('Authentication required.', 401, null, 'UNAUTHORIZED');
+        }
+      } else if (req.user.role !== ROLES.ADMIN_DIRECTOR) {
+        if (!req.user.branchId) {
+          throw new AppError('Your account is not assigned to a branch.', 403, null, 'BRANCH_NOT_ASSIGNED');
+        }
+        where.AND = [{ booking: { branchId: req.user.branchId } }];
+      } else if (branchId && branchId !== 'ALL') {
+        where.AND = [{ booking: { branchId } }];
+      }
 
       // Status filtering
       if (status) {
@@ -171,7 +292,7 @@ class FinanceController {
           where.status = 'REJECTED';
         } else if (upperStatus === 'TEST') {
           where.environment = 'TEST';
-        } else if (upperStatus !== 'ALL') {
+        } else if (!['ALL', 'FAILED_ATTEMPTS'].includes(upperStatus)) {
           where.status = upperStatus;
         }
       }
@@ -220,11 +341,16 @@ class FinanceController {
       // Free-text search
       if (search && search.trim()) {
         const q = search.trim();
+        const receiptCandidates = getReceiptNumberLookupCandidates(q);
         where.OR = [
           { externalReference: { contains: q } },
+          { chapaTransaction: { txRef: { contains: q } } },
+          { receipt: { receiptNumber: { in: receiptCandidates } } },
+          { receipt: { receiptNumber: { contains: q } } },
           { submittedBy: { fullName: { contains: q } } },
           { submittedBy: { phone: { contains: q } } },
           { booking: { reference: { contains: q } } },
+          { booking: { title: { contains: q } } },
           { booking: { customer: { fullName: { contains: q } } } }
         ];
       }
@@ -246,8 +372,9 @@ class FinanceController {
       const verifiedDateFilter = (startDate || endDate) && where.createdAt ? { createdAt: where.createdAt } : {};
       const envConstraint = environment === 'TEST'
         ? { environment: 'TEST' }
-        : environment === 'LIVE'
-        ? { environment: { not: 'TEST' } }
+        : {};
+      const receiptEnvConstraint = environment === 'TEST'
+        ? { environment: 'TEST' }
         : {};
 
       // Execute queries in parallel: records + live DB summary metrics
@@ -275,18 +402,32 @@ class FinanceController {
             },
             receipt: true,
             chapaTransaction: {
-              select: { id: true, txRef: true, status: true, environment: true }
+              select: {
+                id: true,
+                txRef: true,
+                status: true,
+                environment: true,
+                chapaReference: true,
+                failureReason: true,
+                verificationData: true,
+                verifiedAt: true
+              }
             },
             booking: {
               select: {
                 id: true,
                 reference: true,
                 title: true,
+                branchId: true,
+                isTestBooking: true,
+                eventType: true,
                 preferredDate: true,
                 paymentPosition: true,
+                branch: { select: { id: true, name: true, address: true } },
                 customer: { select: { id: true, fullName: true, email: true, phone: true } },
+                assignedCoordinator: { select: { fullName: true, email: true, phone: true } },
                 contracts: {
-                  where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT'] } },
+                  orderBy: { version: 'desc' },
                   select: {
                     id: true,
                     version: true,
@@ -318,7 +459,10 @@ class FinanceController {
         // 4. Total pending amount awaiting verification
         prisma.payment.aggregate({
           _sum: { amount: true },
-          where: { status: { in: ['SUBMITTED', 'UNDER_REVIEW'] }, ...envConstraint }
+          where: {
+            status: { in: ['SUBMITTED', 'UNDER_REVIEW'] },
+            ...(environment === 'TEST' ? { environment: 'TEST' } : {})
+          }
         }),
         // 5. TEST transactions separated from real funds
         prisma.payment.count({
@@ -327,15 +471,23 @@ class FinanceController {
         // 6. Total verified amount received
         prisma.payment.aggregate({
           _sum: { amount: true },
-          where: { status: 'VERIFIED', ...envConstraint, ...verifiedDateFilter }
+          where: {
+            status: 'VERIFIED',
+            ...(environment === 'TEST' ? { environment: 'TEST' } : {}),
+            ...verifiedDateFilter
+          }
         }),
         // 7. Receipts generated count
         prisma.receipt.count({
-          where: { ...(environment === 'TEST' ? { environment: 'TEST' } : environment === 'LIVE' ? { environment: { not: 'TEST' } } : {}) }
+          where: receiptEnvConstraint
         }),
         // 8. Receipts pending count (verified payments without receipt)
         prisma.payment.count({
-          where: { status: 'VERIFIED', ...envConstraint, receipt: null }
+          where: {
+            status: 'VERIFIED',
+            ...(environment === 'TEST' ? { environment: 'TEST' } : {}),
+            receipt: null
+          }
         })
       ]);
 
@@ -349,17 +501,86 @@ class FinanceController {
         receiptsGeneratedCount,
         receiptsPendingCount
       };
+      const gatewayTransactions = await prisma.chapaTransaction.findMany({
+        where: {
+          paymentId: null,
+          status: { in: ['PENDING', 'PROCESSING', 'FAILED', 'CANCELLED', 'EXPIRED'] },
+          ...(req.user?.role === ROLES.ADMIN_DIRECTOR || !req.user
+            ? (branchId && branchId !== 'ALL' ? { booking: { branchId } } : {})
+            : { booking: { branchId: req.user.branchId } }),
+          ...(search && search.trim()
+            ? {
+                OR: [
+                  { txRef: { contains: search.trim() } },
+                  { failureReason: { contains: search.trim() } },
+                  { booking: { reference: { contains: search.trim() } } },
+                  { booking: { title: { contains: search.trim() } } },
+                  { customer: { fullName: { contains: search.trim() } } }
+                ]
+              }
+            : {})
+        },
+        select: {
+          id: true,
+          txRef: true,
+          amount: true,
+          currency: true,
+          paymentType: true,
+          status: true,
+          failureReason: true,
+          createdAt: true,
+          booking: { select: { id: true, reference: true, title: true, branch: { select: { id: true, name: true } } } },
+          customer: { select: { fullName: true, email: true } }
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100
+      });
+      const paymentReviewLogs = payments.length
+        ? await prisma.auditLog.findMany({
+            where: {
+              entity: 'Payment',
+              entityId: { in: payments.map((payment) => payment.id) },
+              action: 'PAYMENT_AMOUNT_REVIEW_REQUIRED'
+            },
+            orderBy: { timestamp: 'desc' },
+            select: { entityId: true, newState: true, reason: true, timestamp: true }
+          })
+        : [];
+      const amountReviewByPaymentId = new Map();
+      paymentReviewLogs.forEach((entry) => {
+        if (!amountReviewByPaymentId.has(entry.entityId)) {
+          amountReviewByPaymentId.set(entry.entityId, {
+            ...(entry.newState || {}),
+            reasonText: entry.reason,
+            flaggedAt: entry.timestamp
+          });
+        }
+      });
+      const paymentsWithReviewFlags = payments.map((payment) => ({
+        ...payment,
+        receipt: payment.receipt
+          ? {
+              ...payment.receipt,
+              receiptNumber: formatReceiptNumber(payment.receipt.receiptNumber)
+            }
+          : null,
+        amountReview: payment.chapaTransaction?.verificationData?.amountReview ||
+          amountReviewByPaymentId.get(payment.id) ||
+          null
+      }));
 
       return sendSuccess(res, 200, 'Payments retrieved successfully.', {
         count: totalCount,
         summary,
+        failedAttemptsCount: gatewayTransactions.length,
         pagination: parsedPage && parsedLimit ? {
           total: totalCount,
           page: parsedPage,
           limit: parsedLimit,
           totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit))
         } : null,
-        payments
+        payments: paymentsWithReviewFlags,
+        gatewayTransactions
       });
     } catch (err) {
       next(err);
@@ -388,12 +609,16 @@ class FinanceController {
               id: true,
               reference: true,
               title: true,
+              branchId: true,
+              branch: { select: { id: true, name: true, address: true } },
               customerId: true,
+              isTestBooking: true,
               paymentPosition: true,
+              eventStatus: true,
               preferredDate: true,
               customer: { select: { id: true, fullName: true, email: true, phone: true } },
               contracts: {
-                where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT'] } },
+                orderBy: { version: 'desc' },
                 select: {
                   id: true,
                   version: true,
@@ -406,19 +631,14 @@ class FinanceController {
               },
               payments: {
                 where: { status: 'VERIFIED' },
-                select: {
-                  id: true,
-                  amount: true,
-                  currency: true,
-                  paymentType: true,
-                  paymentMethod: true,
-                  externalReference: true,
-                  paymentDate: true,
-                  createdAt: true
-                }
+                include: {
+                  receipt: { select: { id: true, receiptNumber: true, issuedAt: true } },
+                  chapaTransaction: { select: { id: true, txRef: true } }
+                },
+                orderBy: { createdAt: 'desc' }
               },
               refunds: {
-                select: { id: true, amount: true, reason: true, createdAt: true }
+                select: { id: true, originalPaymentId: true, amount: true, status: true, reason: true, createdAt: true }
               }
             }
           }
@@ -432,29 +652,138 @@ class FinanceController {
       if (req.user.role === ROLES.CUSTOMER && payment.booking.customerId !== req.user.id) {
         throw new AppError('Access denied: You do not have permission to view this payment.', 403);
       }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        req.user.role !== ROLES.CUSTOMER &&
+        (!req.user.branchId || payment.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this payment belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
+
+      const auditLogs = prisma.auditLog?.findMany
+        ? await prisma.auditLog.findMany({
+            where: {
+              OR: [
+                { entity: 'Payment', entityId: payment.id },
+                ...(payment.chapaTransaction?.id
+                  ? [{ entity: 'ChapaTransaction', entityId: payment.chapaTransaction.id }]
+                  : [])
+              ]
+            },
+            include: { actor: { select: { id: true, fullName: true, role: true } } },
+            orderBy: { timestamp: 'desc' }
+          })
+        : [];
+      const amountReviewLog = auditLogs.find((log) => log.action === 'PAYMENT_AMOUNT_REVIEW_REQUIRED') || null;
 
       // Financial balance calculations
-      const activeContract = payment.booking?.contracts?.[0] || null;
+      const activeContract = selectBookingContract(payment.booking?.contracts || []);
       const contractTotal = activeContract ? Number(activeContract.totalAmount) : 0;
-      const verifiedPayments = (payment.booking?.payments || []);
+      const includeSandbox = shouldIncludeSandboxPayments(payment.booking);
+      const verifiedPayments = dedupeVerifiedPayments(payment.booking?.payments || [], {
+        includeTestPayments: includeSandbox
+      });
+      const verifiedPaymentIds = new Set(verifiedPayments.map((p) => p.id));
+      const processedRefunds = (payment.booking?.refunds || []).filter(
+        (r) => r.status === 'PROCESSED' && verifiedPaymentIds.has(r.originalPaymentId)
+      );
+      const installmentAmounts = calculateInstallmentAmounts({
+        contract: activeContract || {
+          totalAmount: contractTotal,
+          initialPaymentAmount: activeContract?.initialPaymentAmount || 0
+        },
+        payments: payment.booking?.payments || [],
+        refunds: processedRefunds,
+        includeTestPayments: includeSandbox
+      });
       const totalVerifiedPaid = verifiedPayments.reduce((sum, p) => sum + Number(p.amount), 0);
-      const totalRefunded = (payment.booking?.refunds || []).reduce((sum, r) => sum + Number(r.amount), 0);
-      const netPaid = Math.max(0, totalVerifiedPaid - totalRefunded);
-      const outstandingBalance = Math.max(0, contractTotal - netPaid);
+      const totalRefunded = processedRefunds.reduce((sum, r) => sum + Number(r.amount), 0);
+      const netPaid = installmentAmounts.totalPaid;
+      const outstandingBalance = installmentAmounts.remainingBalance;
       const paymentProgress = contractTotal > 0 ? Math.min(100, Math.round((netPaid / contractTotal) * 100)) : 0;
 
       // Filter previous verified payments excluding this specific payment
       const previousVerifiedPayments = verifiedPayments.filter((p) => p.id !== payment.id);
 
+      const hasSeparateCustomerClaim = Boolean(
+        payment.evidenceDocument &&
+          !String(payment.evidenceDocument).startsWith('CHAPA_VERIFIED:')
+      );
+
       return sendSuccess(res, 200, 'Payment details retrieved successfully.', {
         payment: {
           ...payment,
+          receipt: payment.receipt
+            ? {
+                ...payment.receipt,
+                receiptNumber: formatReceiptNumber(payment.receipt.receiptNumber)
+              }
+            : null,
+          amountReview: payment.chapaTransaction?.verificationData?.amountReview || (
+            amountReviewLog
+              ? {
+                  ...(amountReviewLog.newState || {}),
+                  reasonText: amountReviewLog.reason,
+                  flaggedAt: amountReviewLog.timestamp || amountReviewLog.createdAt
+                }
+              : null
+          ),
+          claimAudit: {
+            hasSeparateCustomerClaim,
+            submittedBy: payment.submittedBy || null,
+            submittedAt: payment.createdAt,
+            paymentDate: payment.paymentDate,
+            paymentMethod: payment.paymentMethod,
+            externalReference: payment.externalReference,
+            evidenceDocument: payment.evidenceDocument || null,
+            gatewayVerification: payment.chapaTransaction
+              ? {
+                  provider: 'Chapa',
+                  txRef: payment.chapaTransaction.txRef,
+                  chapaReference: payment.chapaTransaction.chapaReference,
+                  status: payment.chapaTransaction.status,
+                  verifiedAt: payment.chapaTransaction.verifiedAt,
+                  failureReason: payment.chapaTransaction.failureReason,
+                  verificationData: payment.chapaTransaction.verificationData || null
+                }
+              : null,
+            financeReview: {
+              officerName: payment.verification?.verifiedBy?.fullName || null,
+              officerRole: payment.verification?.verifiedBy?.role || null,
+              decision:
+                payment.status === 'VERIFIED'
+                  ? 'APPROVED'
+                  : payment.status === 'REJECTED'
+                  ? 'REJECTED'
+                  : 'PENDING',
+              verifiedAt: payment.verification?.verifiedAt || null,
+              rejectionReason: payment.verification?.rejectionReason || null,
+              notes: payment.verification?.notes || null
+            },
+            auditLogs: auditLogs.map((entry) => ({
+              id: entry.id,
+              action: entry.action,
+              entity: entry.entity,
+              reason: entry.reason,
+              priorState: entry.priorState,
+              newState: entry.newState,
+              timestamp: entry.timestamp || entry.createdAt,
+              actor: entry.actor || null
+            }))
+          },
           financialContext: {
             contractTotal,
             totalVerifiedPaid,
             totalRefunded,
             netPaid,
             outstandingBalance,
+            depositRequired: installmentAmounts.depositRequired,
+            depositPaid: installmentAmounts.depositPaid,
+            depositRemaining: installmentAmounts.depositRemaining,
+            finalBalanceRequired: installmentAmounts.finalBalanceRequired,
+            finalBalancePaid: installmentAmounts.finalBalancePaid,
+            finalBalanceRemaining: outstandingBalance,
+            overpayment: installmentAmounts.overpayment,
             paymentProgress,
             activeContract,
             previousVerifiedPayments
@@ -479,6 +808,17 @@ class FinanceController {
         throw new AppError('isApproved (boolean) is required.', 400);
       }
 
+      const paymentForBranch = await prisma.payment.findUnique({
+        where: { id },
+        select: { booking: { select: { branchId: true } } }
+      });
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || paymentForBranch?.booking?.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this payment belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
+
       const result = await FinanceService.verifyPayment({
         paymentId: id,
         verifiedById: req.user.id,
@@ -487,58 +827,103 @@ class FinanceController {
         notes
       });
 
-      // Dispatch 6-Actor Category 6: Payment Verification Notifications
-      // Strict rule: Test transactions must NEVER trigger real payment confirmation emails!
+      // Dispatch Customer + Assigned Branch Coordinator emails after payment approval/rejection
       prisma.payment.findUnique({
         where: { id },
         include: {
+          receipt: true,
+          chapaTransaction: true,
+          verification: {
+            include: { verifiedBy: { select: { id: true, fullName: true } } }
+          },
           booking: {
             include: {
+              branch: { select: { id: true, name: true, address: true } },
               customer: { select: { id: true, fullName: true, email: true, phone: true } },
-              assignedCoordinator: { select: { id: true, fullName: true, email: true, phone: true } }
+              assignedCoordinator: { select: { id: true, fullName: true, email: true, phone: true } },
+              package: { select: { name: true } },
+              items: { select: { service: { select: { name: true } } } },
+              contracts: {
+                orderBy: { version: 'desc' },
+                select: {
+                  id: true,
+                  version: true,
+                  status: true,
+                  totalAmount: true,
+                  initialPaymentAmount: true,
+                  serviceSnapshots: { select: { serviceTitle: true } }
+                }
+              },
+              quotations: {
+                where: { status: 'ACCEPTED' },
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: { lineItems: { select: { serviceTitle: true } } }
+              },
+              payments: {
+                where: { status: 'VERIFIED' },
+                select: {
+                  id: true,
+                  amount: true,
+                  status: true,
+                  environment: true,
+                  paymentType: true,
+                  paymentDate: true,
+                  createdAt: true,
+                  chapaTransaction: { select: { id: true, txRef: true } },
+                  verification: { select: { verifiedAt: true } },
+                  receipt: { select: { issuedAt: true } }
+                }
+              },
+              refunds: {
+                where: { status: 'PROCESSED' },
+                select: { amount: true, originalPaymentId: true, status: true, processedAt: true, createdAt: true }
+              }
             }
           }
         }
-      }).then((payRecord) => {
+      }).then(async (payRecord) => {
         if (!payRecord || !payRecord.booking) return;
         const b = payRecord.booking;
         const cust = b.customer;
-        const isTestTx = payRecord.environment === 'TEST' || payRecord.paymentMethod === 'TEST';
+        const issuedReceipt = payRecord.receipt || result.receipt;
 
         if (isApproved) {
-          if (!isTestTx) {
-            emailNotificationService.sendPaymentVerified({
-              payment: result.payment,
-              receipt: result.receipt,
-              customer: cust,
-              financeOfficer: req.user,
-              booking: b,
-              isTestTransaction: false
-            }).catch(() => {});
-
-            if (result.payment?.paymentType === 'INITIAL_50_PERCENT' || result.payment?.paymentType === 'DEPOSIT') {
-              emailNotificationService.sendDepositConfirmation({
-                payment: result.payment,
-                customer: cust,
-                coordinator: b.assignedCoordinator,
-                booking: b
-              }).catch(() => {});
-            }
-
-            if (b.paymentPosition === 'PAID_IN_FULL') {
-              emailNotificationService.sendFinalPaymentVerified({
-                payment: result.payment,
-                receipt: result.receipt,
-                customer: cust,
-                financeOfficer: req.user,
-                booking: b
-              }).catch(() => {});
+          let receiptSummary = null;
+          let receiptPdfBuffer = null;
+          let receiptFileName = null;
+          if (issuedReceipt) {
+            try {
+              const generated = await buildPaymentReceiptPdfBuffer({
+                payment: payRecord,
+                receipt: issuedReceipt,
+                isFinanceViewer: false
+              });
+              receiptSummary = generated.snapshot;
+              receiptPdfBuffer = generated.pdfBuffer;
+              receiptFileName = generated.fileName;
+            } catch {
+              receiptSummary = null;
             }
           }
-        } else {
-          emailNotificationService.sendPaymentRejected({
-            payment: result.payment,
+
+          await emailNotificationService.sendPaymentVerified({
+            payment: payRecord,
+            receipt: issuedReceipt,
+            receiptSummary,
+            receiptPdfBuffer,
+            receiptFileName,
             customer: cust,
+            coordinator: b.assignedCoordinator,
+            financeOfficer: req.user,
+            booking: b
+          }).catch(() => {});
+        } else {
+          await emailNotificationService.sendPaymentRejected({
+            payment: payRecord,
+            transaction: payRecord.chapaTransaction,
+            customer: cust,
+            coordinator: b.assignedCoordinator,
             financeOfficer: req.user,
             booking: b,
             reason: rejectionReason
@@ -567,9 +952,11 @@ class FinanceController {
       const booking = await prisma.booking.findUnique({
         where: { id: bookingId },
         include: {
-          contracts: { where: { status: 'SIGNED' } },
+          contracts: {
+            orderBy: { version: 'desc' }
+          },
           payments: {
-            include: { receipt: true, verification: true }
+            include: { receipt: true, verification: true, chapaTransaction: true }
           },
           refunds: true
         }
@@ -582,22 +969,79 @@ class FinanceController {
       if (req.user.role === ROLES.CUSTOMER && booking.customerId !== req.user.id) {
         throw new AppError('Access denied.', 403);
       }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        req.user.role !== ROLES.CUSTOMER &&
+        (!req.user.branchId || booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this booking belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
 
-      const activeContract = booking.contracts[0];
-      const totalContracted = activeContract ? activeContract.totalAmount : new Prisma.Decimal(0);
+      const activeContract = selectBookingContract(booking.contracts);
+      const adjustments = await prisma.financialAdjustment.findMany({
+        where: { bookingId },
+        select: { amount: true, adjustmentType: true }
+      });
+      const adjustmentTotal = adjustments.reduce((total, adjustment) => {
+        if (adjustment.adjustmentType === 'DEBIT') return total.add(adjustment.amount);
+        if (adjustment.adjustmentType === 'CREDIT') return total.sub(adjustment.amount);
+        return total;
+      }, new Prisma.Decimal(0));
+      const signedContractTotal = activeContract
+        ? new Prisma.Decimal(activeContract.totalAmount)
+        : new Prisma.Decimal(0);
+      const adjustedContractTotal = signedContractTotal.add(adjustmentTotal);
+      const totalContracted = adjustedContractTotal.greaterThan(0)
+        ? adjustedContractTotal
+        : new Prisma.Decimal(0);
       const initialDepositRequired = activeContract ? activeContract.initialPaymentAmount : new Prisma.Decimal(0);
-      const finalPaymentDue = activeContract ? activeContract.finalPaymentAmount : new Prisma.Decimal(0);
 
-      const verifiedPayments = booking.payments.filter((p) => p.status === 'VERIFIED');
+      const includeSandbox = shouldIncludeSandboxPayments(booking);
+      const eligiblePayments = booking.payments.filter(
+        (payment) => includeSandbox || payment.environment === 'LIVE'
+      );
+      const verifiedPayments = dedupeVerifiedPayments(eligiblePayments, {
+        includeTestPayments: includeSandbox
+      });
+      const testModeVerifiedPayments = booking.payments.filter(
+        (p) => p.status === 'VERIFIED' && p.environment === 'TEST'
+      );
       const totalVerifiedPaid = verifiedPayments.reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
+      const testModeVerifiedPaid = testModeVerifiedPayments.reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
 
-      const pendingPayments = booking.payments.filter((p) => p.status === 'SUBMITTED');
+      const pendingPayments = eligiblePayments.filter((payment) =>
+        ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(payment.status)
+      );
       const totalPending = pendingPayments.reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
+      const testModePending = booking.payments
+        .filter((p) => ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(p.status) && p.environment === 'TEST')
+        .reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
 
-      const totalRefunded = booking.refunds.reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
-
-      const netPaid = totalVerifiedPaid.sub(totalRefunded);
-      const balanceOutstanding = totalContracted.sub(netPaid);
+      const verifiedPaymentIds = new Set(verifiedPayments.map((payment) => payment.id));
+      const processedRefunds = booking.refunds.filter(
+        (refund) => refund.status === 'PROCESSED' && verifiedPaymentIds.has(refund.originalPaymentId)
+      );
+      const totalRefunded = processedRefunds.reduce((sum, refund) => sum.add(refund.amount), new Prisma.Decimal(0));
+      const installmentAmounts = calculateInstallmentAmounts({
+        contract: {
+          ...(activeContract || {}),
+          totalAmount: totalContracted,
+          initialPaymentAmount: initialDepositRequired
+        },
+        payments: booking.payments,
+        refunds: processedRefunds,
+        includeTestPayments: includeSandbox
+      });
+      const finalPaymentDue = new Prisma.Decimal(installmentAmounts.finalBalanceRequired);
+      const netPaid = new Prisma.Decimal(installmentAmounts.totalPaid);
+      const balanceOutstanding = new Prisma.Decimal(installmentAmounts.remainingBalance);
+      let paymentPosition = 'UNPAID';
+      if (netPaid.greaterThan(0)) {
+        paymentPosition = balanceOutstanding.isZero() ? 'PAID' : 'PARTIALLY_PAID';
+      }
+      if (booking.eventStatus === 'COMPLETED' && paymentPosition !== 'PAID') {
+        paymentPosition = 'BALANCE_OUTSTANDING';
+      }
 
       return sendSuccess(res, 200, 'Financial summary retrieved.', {
         summary: {
@@ -607,15 +1051,20 @@ class FinanceController {
           totalContracted,
           initialDepositRequired,
           finalPaymentDue,
+          initialDepositPaid: installmentAmounts.depositPaid,
+          initialDepositRemaining: installmentAmounts.depositRemaining,
           totalVerifiedPaid,
+          testModeVerifiedPaid,
           totalPending,
+          testModePending,
           totalRefunded,
           netPaid,
           balanceOutstanding: balanceOutstanding.lessThan(0) ? new Prisma.Decimal(0) : balanceOutstanding,
-          paymentPosition: booking.paymentPosition,
+          paymentPosition,
           isContractSigned: Boolean(activeContract),
+          adjustments,
           payments: booking.payments,
-          refunds: booking.refunds
+          refunds: processedRefunds
         }
       });
     } catch (err) {
@@ -643,6 +1092,12 @@ class FinanceController {
 
       // 1. Fetch refunds
       const refunds = await prisma.refund.findMany({
+        where:
+          req.user.role === ROLES.ADMIN_DIRECTOR
+            ? {}
+            : req.user.branchId
+              ? { booking: { branchId: req.user.branchId } }
+              : { booking: { branchId: null } },
         include: {
           booking: {
             select: {
@@ -656,7 +1111,23 @@ class FinanceController {
               customer: { select: { id: true, fullName: true, email: true, phone: true } },
               contracts: {
                 where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT'] } },
-                select: { id: true, version: true, totalAmount: true }
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: {
+                  id: true,
+                  version: true,
+                  totalAmount: true,
+                  initialPaymentAmount: true,
+                  serviceSnapshots: { select: { serviceTitle: true } }
+                }
+              },
+              quotations: {
+                where: { status: 'ACCEPTED' },
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: {
+                  lineItems: { select: { serviceTitle: true } }
+                }
               }
             }
           },
@@ -689,7 +1160,14 @@ class FinanceController {
       const adjApproverIds = [...new Set(adjustments.map((a) => a.approvedById))];
       const [adjBookings, adjApprovers] = await Promise.all([
         prisma.booking.findMany({
-          where: { id: { in: adjBookingIds } },
+          where: {
+            id: { in: adjBookingIds },
+            ...(req.user.role === ROLES.ADMIN_DIRECTOR
+              ? {}
+              : req.user.branchId
+                ? { branchId: req.user.branchId }
+                : { branchId: null })
+          },
           select: {
             id: true,
             reference: true,
@@ -712,6 +1190,9 @@ class FinanceController {
       ]);
       const adjBookingMap = new Map(adjBookings.map((b) => [b.id, b]));
       const adjApproverMap = new Map(adjApprovers.map((u) => [u.id, u]));
+      const scopedAdjustments = adjustments.filter((adjustment) =>
+        adjBookingMap.has(adjustment.bookingId)
+      );
 
       // 3. Normalize into unified records
       const normalizedRefunds = refunds.map((r) => {
@@ -736,7 +1217,7 @@ class FinanceController {
         };
       });
 
-      const normalizedAdjustments = adjustments.map((a) => {
+      const normalizedAdjustments = scopedAdjustments.map((a) => {
         const booking = adjBookingMap.get(a.bookingId) || null;
         const isTest = Boolean(booking?.isTestBooking);
         const isCredit = a.adjustmentType === 'CREDIT';
@@ -802,6 +1283,7 @@ class FinanceController {
               reference: true,
               title: true,
               customer: { select: { id: true, fullName: true, email: true, phone: true } },
+              assignedCoordinator: { select: { fullName: true, email: true, phone: true } },
               contracts: {
                 where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED'] } },
                 select: { id: true, totalAmount: true }
@@ -1380,39 +1862,97 @@ class FinanceController {
 
   /**
    * GET /api/finance/receipts/:receiptNumber
-   * Retrieve official receipt details for printing / auditing
+   * Retrieve Finance-approved receipt details for display and auditing
    */
   static async getReceiptByNumber(req, res, next) {
     try {
       const { receiptNumber } = req.params;
 
-      const receipt = await prisma.receipt.findUnique({
-        where: { receiptNumber },
-        include: {
-          booking: {
-            select: {
-              id: true,
-              reference: true,
-              title: true,
-              customer: { select: { id: true, fullName: true, email: true, phone: true } },
-              contracts: {
-                where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT'] } },
-                select: { id: true, version: true, totalAmount: true }
+      const receiptInclude = {
+        booking: {
+          select: {
+            id: true,
+            reference: true,
+            title: true,
+            branchId: true,
+            isTestBooking: true,
+            eventType: true,
+            specialRequirements: true,
+            preferredDate: true,
+            city: true,
+            branch: { select: { id: true, name: true, address: true } },
+            package: { select: { name: true } },
+            items: { select: { service: { select: { name: true } } } },
+            customer: { select: { id: true, fullName: true, email: true, phone: true } },
+            assignedCoordinator: { select: { fullName: true, email: true, phone: true } },
+            contracts: {
+              orderBy: { version: 'desc' },
+              select: {
+                id: true,
+                version: true,
+                status: true,
+                totalAmount: true,
+                initialPaymentAmount: true,
+                serviceSnapshots: { select: { serviceTitle: true } }
               }
+            },
+            quotations: {
+              where: { status: 'ACCEPTED' },
+              orderBy: { version: 'desc' },
+              take: 1,
+              select: {
+                lineItems: { select: { serviceTitle: true } }
+              }
+            },
+            payments: {
+              where: { status: 'VERIFIED' },
+              select: {
+                id: true,
+                amount: true,
+                status: true,
+                environment: true,
+                paymentType: true,
+                paymentDate: true,
+                createdAt: true,
+                chapaTransaction: { select: { id: true, txRef: true } },
+                verification: { select: { verifiedAt: true } },
+                receipt: { select: { issuedAt: true } }
+              }
+            },
+            refunds: {
+              where: { status: 'PROCESSED' },
+              select: { amount: true, originalPaymentId: true, status: true, processedAt: true, createdAt: true }
             }
-          },
-          payment: {
-            include: {
-              verification: {
-                include: { verifiedBy: { select: { id: true, fullName: true, role: true } } }
-              }
+          }
+        },
+        payment: {
+          include: {
+            chapaTransaction: { select: { id: true, txRef: true } },
+            verification: {
+              include: { verifiedBy: { select: { id: true, fullName: true, role: true } } }
             }
           }
         }
+      };
+
+      const lookupCandidates = getReceiptNumberLookupCandidates(receiptNumber);
+      let receipt = await prisma.receipt.findUnique({
+        where: { receiptNumber },
+        include: receiptInclude
       });
+      if (!receipt && lookupCandidates.length > 1 && prisma.receipt.findFirst) {
+        receipt = await prisma.receipt.findFirst({
+          where: { receiptNumber: { in: lookupCandidates } },
+          include: receiptInclude
+        });
+      }
 
       if (!receipt) {
         throw new AppError('Receipt not found.', 404);
+      }
+
+      if (receipt.payment?.status !== 'VERIFIED') {
+        throw new AppError('Receipt is available only after Finance approval.', 404);
       }
 
       // Check permission
@@ -1420,32 +1960,21 @@ class FinanceController {
         throw new AppError('Access denied: You do not have permission to view this receipt.', 403);
       }
 
-      // Ensure official receipt parameters are verified
+      const isFinanceViewer = [ROLES.FINANCE, ROLES.ADMIN_DIRECTOR].includes(req.user.role);
+      const companyIdentity = await resolveReceiptCompanyIdentity();
+      const paymentForSnapshot = {
+        ...receipt.payment,
+        receipt: { issuedAt: receipt.issuedAt }
+      };
 
       return sendSuccess(res, 200, 'Official receipt retrieved successfully.', {
-        receipt: {
-          receiptNumber: receipt.receiptNumber,
-          customerName: receipt.booking?.customer?.fullName || 'Valued Client',
-          customerPhone: receipt.booking?.customer?.phone,
-          customerEmail: receipt.booking?.customer?.email,
-          bookingReference: receipt.booking?.reference,
-          contractReference: receipt.booking?.contracts?.[0]?.id ? `CNT-${receipt.booking.contracts[0].version}` : 'N/A',
-          amount: Number(receipt.amount),
-          currency: receipt.currency,
-          paymentMethod: receipt.payment?.paymentMethod,
-          externalReference: receipt.payment?.externalReference,
-          issuedAt: receipt.issuedAt,
-          verifiedAt: receipt.payment?.verification?.verifiedAt || receipt.issuedAt,
-          verifiedBy: receipt.payment?.verification?.verifiedBy?.fullName || 'Eventora Finance Officer',
-          company: {
-            name: 'Eventora Events & Celebrations PLC',
-            address: 'Bole Sub-City, Mickey Leland St, Addis Ababa, Ethiopia',
-            phone: '+251 11 661 2345',
-            email: 'finance@eventora.et',
-            tin: '0092817462',
-            vat: '118274619'
-          }
-        }
+        receipt: buildReceiptPayload({
+          receipt,
+          payment: paymentForSnapshot,
+          booking: receipt.booking,
+          companyIdentity,
+          isFinanceViewer
+        })
       });
     } catch (err) {
       next(err);
@@ -1454,7 +1983,7 @@ class FinanceController {
 
   /**
    * POST /api/finance/payments/:id/receipt
-   * Issue official receipt for an eligible verified real payment
+   * Issue receipt for an eligible Finance-verified payment
    */
   static async generateReceipt(req, res, next) {
     try {
@@ -1464,12 +1993,51 @@ class FinanceController {
         where: { id },
         include: {
           receipt: true,
+          chapaTransaction: { select: { id: true, txRef: true } },
           booking: {
             include: {
+              branch: { select: { id: true, name: true, address: true } },
+              package: { select: { name: true } },
+              items: { select: { service: { select: { name: true } } } },
               customer: { select: { id: true, fullName: true, email: true, phone: true } },
+              assignedCoordinator: { select: { fullName: true, email: true, phone: true } },
               contracts: {
-                where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT'] } },
-                select: { id: true, version: true, totalAmount: true }
+                orderBy: { version: 'desc' },
+                select: {
+                  id: true,
+                  version: true,
+                  status: true,
+                  totalAmount: true,
+                  initialPaymentAmount: true,
+                  serviceSnapshots: { select: { serviceTitle: true } }
+                }
+              },
+              quotations: {
+                where: { status: 'ACCEPTED' },
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: {
+                  lineItems: { select: { serviceTitle: true } }
+                }
+              },
+              payments: {
+                where: { status: 'VERIFIED' },
+                select: {
+                  id: true,
+                  amount: true,
+                  status: true,
+                  environment: true,
+                  paymentType: true,
+                  paymentDate: true,
+                  createdAt: true,
+                  chapaTransaction: { select: { id: true, txRef: true } },
+                  verification: { select: { verifiedAt: true } },
+                  receipt: { select: { issuedAt: true } }
+                }
+              },
+              refunds: {
+                where: { status: 'PROCESSED' },
+                select: { amount: true, originalPaymentId: true, status: true, processedAt: true, createdAt: true }
               }
             }
           },
@@ -1487,40 +2055,28 @@ class FinanceController {
         throw new AppError('Only VERIFIED payments are eligible for official receipt generation.', 400);
       }
 
+      const companyIdentity = await resolveReceiptCompanyIdentity();
+
       if (payment.receipt) {
-        return sendSuccess(res, 200, 'Receipt already exists for this payment.', {
+        return sendSuccess(res, 200, 'Official receipt already exists for this payment.', {
           receipt: {
             ...payment.receipt,
-            customerName: payment.booking?.customer?.fullName || 'Valued Client',
-            customerPhone: payment.booking?.customer?.phone,
-            customerEmail: payment.booking?.customer?.email,
-            bookingReference: payment.booking?.reference,
-            contractReference: payment.booking?.contracts?.[0]?.id ? `CNT-${payment.booking.contracts[0].version}` : 'N/A',
-            amount: Number(payment.receipt.amount),
-            currency: payment.receipt.currency,
-            paymentMethod: payment.paymentMethod,
-            externalReference: payment.externalReference,
-            issuedAt: payment.receipt.issuedAt,
-            verifiedAt: payment.verification?.verifiedAt || payment.receipt.issuedAt,
-            verifiedBy: payment.verification?.verifiedBy?.fullName || 'Eventora Finance Officer',
-            company: {
-              name: 'Eventora Events & Celebrations PLC',
-              address: 'Bole Sub-City, Mickey Leland St, Addis Ababa, Ethiopia',
-              phone: '+251 11 661 2345',
-              email: 'finance@eventora.et',
-              tin: '0092817462',
-              vat: '118274619'
-            }
+            ...buildReceiptPayload({
+              receipt: payment.receipt,
+              payment,
+              booking: payment.booking,
+              companyIdentity,
+              isFinanceViewer: true
+            })
           },
           isDuplicate: true
         });
       }
 
-      const receiptCount = await prisma.receipt.count();
-      const year = new Date().getFullYear();
-      const receiptNumber = `REC-${year}-${String(receiptCount + 1).padStart(5, '0')}`;
-
       const receipt = await prisma.$transaction(async (tx) => {
+        const receiptNumber = await generateNextAzraReceiptNumber(
+          tx.receipt?.findMany || tx.receipt?.count ? tx : prisma
+        );
         const newReceipt = await tx.receipt.create({
           data: {
             receiptNumber,
@@ -1552,30 +2108,102 @@ class FinanceController {
       });
 
       return sendSuccess(res, 201, 'Official receipt generated successfully.', {
-        receipt: {
-          receiptNumber: receipt.receiptNumber,
-          customerName: payment.booking?.customer?.fullName || 'Valued Client',
-          customerPhone: payment.booking?.customer?.phone,
-          customerEmail: payment.booking?.customer?.email,
-          bookingReference: payment.booking?.reference,
-          contractReference: payment.booking?.contracts?.[0]?.id ? `CNT-${payment.booking.contracts[0].version}` : 'N/A',
-          amount: Number(receipt.amount),
-          currency: receipt.currency,
-          paymentMethod: payment.paymentMethod,
-          externalReference: payment.externalReference,
-          issuedAt: receipt.issuedAt,
-          verifiedAt: payment.verification?.verifiedAt || receipt.issuedAt,
-          verifiedBy: payment.verification?.verifiedBy?.fullName || req.user.fullName || 'Eventora Finance Officer',
-          company: {
-            name: 'Eventora Events & Celebrations PLC',
-            address: 'Bole Sub-City, Mickey Leland St, Addis Ababa, Ethiopia',
-            phone: '+251 11 661 2345',
-            email: 'finance@eventora.et',
-            tin: '0092817462',
-            vat: '118274619'
+        receipt: buildReceiptPayload({
+          receipt,
+          payment: { ...payment, receipt },
+          booking: payment.booking,
+          companyIdentity,
+          isFinanceViewer: true
+        })
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * GET /api/finance/payments/:id/receipt/pdf
+   * Download the AZRA receipt for a Finance-approved payment.
+   */
+  static async downloadReceiptPdf(req, res, next) {
+    try {
+      const payment = await prisma.payment.findUnique({
+        where: { id: req.params.id },
+        include: {
+          receipt: true,
+          chapaTransaction: { select: { id: true, txRef: true } },
+          booking: {
+            include: {
+              branch: { select: { id: true, name: true, address: true } },
+              customer: { select: { id: true, fullName: true, email: true, phone: true } },
+              assignedCoordinator: { select: { fullName: true, email: true, phone: true } },
+              package: { select: { name: true } },
+              items: { select: { service: { select: { name: true } } } },
+              contracts: {
+                orderBy: { version: 'desc' },
+                select: {
+                  id: true,
+                  version: true,
+                  status: true,
+                  totalAmount: true,
+                  initialPaymentAmount: true,
+                  serviceSnapshots: { select: { serviceTitle: true } }
+                }
+              },
+              quotations: {
+                where: { status: 'ACCEPTED' },
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: {
+                  lineItems: { select: { serviceTitle: true } }
+                }
+              },
+              payments: {
+                where: { status: 'VERIFIED' },
+                select: {
+                  id: true,
+                  amount: true,
+                  status: true,
+                  environment: true,
+                  paymentType: true,
+                  paymentDate: true,
+                  createdAt: true,
+                  chapaTransaction: { select: { id: true, txRef: true } },
+                  verification: { select: { verifiedAt: true } },
+                  receipt: { select: { issuedAt: true } }
+                }
+              },
+              refunds: {
+                where: { status: 'PROCESSED' },
+                select: { amount: true, originalPaymentId: true, status: true, processedAt: true, createdAt: true }
+              }
+            }
+          },
+          verification: {
+            include: { verifiedBy: { select: { id: true, fullName: true } } }
           }
         }
       });
+
+      if (!payment || payment.status !== 'VERIFIED' || !payment.receipt) {
+        throw new AppError('A receipt is available only after Finance verification and approval.', 404);
+      }
+
+      if (req.user.role === ROLES.CUSTOMER && payment.booking?.customer?.id !== req.user.id) {
+        throw new AppError('Access denied: You do not have permission to download this payment document.', 403);
+      }
+
+      const isFinanceViewer = [ROLES.FINANCE, ROLES.ADMIN_DIRECTOR].includes(req.user.role);
+      const { pdfBuffer, fileName } = await buildPaymentReceiptPdfBuffer({
+        payment,
+        receipt: payment.receipt,
+        isFinanceViewer
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', pdfBuffer.length);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      return res.status(200).send(pdfBuffer);
     } catch (err) {
       next(err);
     }
@@ -1592,6 +2220,7 @@ class FinanceController {
         search,
         eventType,
         paymentStatus,
+        branchId,
         startDate,
         endDate,
         sortBy = 'eventDate',
@@ -1602,6 +2231,23 @@ class FinanceController {
 
       // Base query condition
       const where = {};
+
+      if ([ROLES.FINANCE, ROLES.ADMIN_DIRECTOR].includes(req.user.role)) {
+        where.status = { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'] };
+        where.contracts = { some: { status: 'SIGNED' } };
+      }
+
+      if (req.user.role === ROLES.FINANCE) {
+        if (!req.user.branchId) {
+          if (config.nodeEnv !== 'test') {
+            throw new AppError('Your account is not assigned to a branch.', 403, null, 'BRANCH_NOT_ASSIGNED');
+          }
+        } else {
+          where.branchId = req.user.branchId;
+        }
+      } else if (req.user.role === ROLES.ADMIN_DIRECTOR && branchId && branchId !== 'ALL') {
+        where.branchId = branchId;
+      }
 
       // If customer role, restrict to their own records
       if (req.user.role === ROLES.CUSTOMER) {
@@ -1642,6 +2288,7 @@ class FinanceController {
       const bookings = await prisma.booking.findMany({
         where,
         include: {
+          branch: { select: { id: true, name: true, address: true } },
           customer: {
             select: { id: true, fullName: true, email: true, phone: true }
           },
@@ -1649,7 +2296,6 @@ class FinanceController {
             select: { id: true, fullName: true, email: true, phone: true }
           },
           contracts: {
-            where: { status: { in: ['SIGNED', 'PARTIALLY_SIGNED', 'PREPARED', 'SENT', 'DRAFT'] } },
             orderBy: { version: 'desc' },
             select: {
               id: true,
@@ -1667,6 +2313,7 @@ class FinanceController {
           payments: {
             include: {
               receipt: true,
+              chapaTransaction: { select: { id: true, txRef: true } },
               verification: {
                 include: { verifiedBy: { select: { id: true, fullName: true, role: true } } }
               }
@@ -1685,34 +2332,37 @@ class FinanceController {
 
       // Process each booking's financial ledger
       const allBalances = bookings.map((b) => {
-        const activeContract = b.contracts.find((c) => c.status === 'SIGNED') || b.contracts[0] || null;
-        const contractTotal = activeContract
-          ? Number(activeContract.totalAmount)
-          : Number(b.budgetEstimate || 0);
+        const activeContract = selectBookingContract(b.contracts || []);
+        const contractTotal = activeContract ? Number(activeContract.totalAmount) : 0;
 
         const initialRequired = activeContract
           ? Number(activeContract.initialPaymentAmount)
           : Math.round(contractTotal * 0.5);
 
-        const finalRequired = activeContract
-          ? Number(activeContract.finalPaymentAmount)
-          : Math.max(0, contractTotal - initialRequired);
-
-        // Sum verified payments (strictly excluding TEST mode transactions)
-        const verifiedPayments = (b.payments || []).filter(
-          (p) => p.status === 'VERIFIED' && p.environment !== 'TEST'
-        );
+        const includeSandbox = shouldIncludeSandboxPayments(b);
+        const installmentAmounts = calculateInstallmentAmounts({
+          contract: activeContract || {
+            totalAmount: contractTotal,
+            initialPaymentAmount: initialRequired
+          },
+          payments: b.payments || [],
+          refunds: b.refunds || [],
+          includeTestPayments: includeSandbox
+        });
+        const finalRequired = installmentAmounts.finalBalanceRequired;
+        const verifiedPayments = dedupeVerifiedPayments(b.payments || [], {
+          includeTestPayments: includeSandbox
+        });
         const totalVerifiedPaid = verifiedPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+        const verifiedPaymentIds = new Set(verifiedPayments.map((p) => p.id));
+        const totalRefunded = (b.refunds || [])
+          .filter((r) => r.status === 'PROCESSED' && verifiedPaymentIds.has(r.originalPaymentId))
+          .reduce((sum, r) => sum + Number(r.amount), 0);
 
-        // Sum approved refunds
-        const approvedRefunds = (b.refunds || []).filter(
-          (r) => r.status === 'PROCESSED' || r.status === 'APPROVED'
-        );
-        const totalRefunded = approvedRefunds.reduce((sum, r) => sum + Number(r.amount), 0);
-
-        const netPaid = Math.max(0, totalVerifiedPaid - totalRefunded);
-        const outstanding = Math.max(0, contractTotal - netPaid);
+        const netPaid = installmentAmounts.totalPaid;
+        const outstanding = installmentAmounts.remainingBalance;
         const paymentProgress = contractTotal > 0 ? Math.min(100, Math.round((netPaid / contractTotal) * 100)) : 0;
+        const eventCompleted = isEventCompleted(b);
 
         // Determine contractual next due date and stage
         let nextDueAmount = 0;
@@ -1728,10 +2378,10 @@ class FinanceController {
           nextDueAmount = 0;
           nextDueDate = null;
           nextStage = 'FULLY_SETTLED';
-        } else if (netPaid < initialRequired) {
+        } else if (installmentAmounts.depositRemaining > 0) {
           // Initial deposit is still due
-          nextDueAmount = initialRequired - netPaid;
-          nextStage = 'INITIAL_DEPOSIT';
+          nextDueAmount = installmentAmounts.depositRemaining;
+          nextStage = DEPOSIT_PAYMENT_TYPE;
           // Due date is before the event (14 days before event date)
           const depositDueDate = new Date(eventDate);
           depositDueDate.setDate(depositDueDate.getDate() - 14);
@@ -1747,22 +2397,16 @@ class FinanceController {
           } else {
             calculatedStatus = netPaid > 0 ? 'PARTIALLY_PAID' : 'NOT_YET_DUE';
           }
+        } else if (!eventCompleted) {
+          nextDueAmount = 0;
+          nextDueDate = null;
+          nextStage = 'FINAL_BALANCE_NOT_YET_DUE';
+          calculatedStatus = 'NOT_YET_DUE';
         } else {
-          // Initial deposit is satisfied; final settlement is due upon completion of event services
           nextDueAmount = outstanding;
-          nextStage = 'FINAL_SETTLEMENT';
-          nextDueDate = eventDate;
-
-          const diffDays = Math.ceil((eventDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-          if (diffDays < 0 || b.eventStatus === 'COMPLETED') {
-            calculatedStatus = 'OVERDUE';
-          } else if (diffDays === 0) {
-            calculatedStatus = 'DUE';
-          } else if (diffDays <= 7) {
-            calculatedStatus = 'DUE_SOON';
-          } else {
-            calculatedStatus = 'NOT_YET_DUE';
-          }
+          nextStage = FINAL_BALANCE_PAYMENT_TYPE;
+          nextDueDate = null;
+          calculatedStatus = 'DUE';
         }
 
         return {
@@ -1774,6 +2418,7 @@ class FinanceController {
           eventStatus: b.eventStatus,
           bookingStatus: b.status,
           city: b.city,
+          branch: b.branch || null,
           locationName: b.locationName,
           guestCount: b.guestCount,
           customer: b.customer,
@@ -1781,12 +2426,20 @@ class FinanceController {
           contract: activeContract,
           contractValue: contractTotal,
           initialDepositRequired: initialRequired,
+          depositPaid: installmentAmounts.depositPaid,
+          depositRemaining: installmentAmounts.depositRemaining,
           finalPaymentRequired: finalRequired,
+          finalBalancePaid: installmentAmounts.finalBalancePaid,
+          finalBalanceRemaining: outstanding,
           verifiedPaid: totalVerifiedPaid,
           refundedAmount: totalRefunded,
           netPaid,
           outstanding,
           paymentProgress,
+          testVerifiedAmount: (b.payments || [])
+            .filter((p) => p.status === 'VERIFIED' && p.environment === 'TEST')
+            .reduce((sum, p) => sum + Number(p.amount), 0),
+          isEventCompleted: eventCompleted,
           nextDueAmount,
           nextDueDate,
           nextStage,
@@ -1904,7 +2557,7 @@ class FinanceController {
             where: { status: 'VERIFIED' }
           },
           refunds: {
-            where: { status: { in: ['PROCESSED', 'APPROVED'] } }
+            where: { status: 'PROCESSED' }
           }
         }
       });
@@ -1919,13 +2572,30 @@ class FinanceController {
 
       const activeContract = booking.contracts[0] || null;
       const contractTotal = activeContract ? Number(activeContract.totalAmount) : Number(booking.budgetEstimate || 0);
-      const totalPaid = booking.payments.reduce((sum, p) => sum + Number(p.amount), 0);
-      const totalRefunded = booking.refunds.reduce((sum, r) => sum + Number(r.amount), 0);
-      const netPaid = Math.max(0, totalPaid - totalRefunded);
-      const outstanding = Math.max(0, contractTotal - netPaid);
+      const installmentAmounts = calculateInstallmentAmounts({
+        contract: activeContract || {
+          totalAmount: contractTotal,
+          initialPaymentAmount: contractTotal * 0.5
+        },
+        payments: booking.payments,
+        refunds: booking.refunds,
+        includeTestPayments: shouldIncludeSandboxPayments(booking)
+      });
+      const outstanding = installmentAmounts.depositRemaining > 0
+        ? installmentAmounts.depositRemaining
+        : installmentAmounts.remainingBalance;
+      const eventCompleted = isEventCompleted(booking);
 
       if (outstanding <= 0) {
         throw new AppError('Customer has no outstanding balance for this booking. Payment reminder not required.', 400);
+      }
+      if (installmentAmounts.depositRemaining <= 0 && !eventCompleted) {
+        throw new AppError(
+          'The final balance reminder is available only after the contracted services are completed.',
+          409,
+          null,
+          'FINAL_BALANCE_NOT_DUE'
+        );
       }
 
       const formattedETB = `${outstanding.toLocaleString('en-US')} ETB`;
@@ -1936,13 +2606,12 @@ class FinanceController {
         year: 'numeric'
       });
 
-      const initialRequired = activeContract ? Number(activeContract.initialPaymentAmount) : contractTotal * 0.5;
-      const isInitialDue = netPaid < initialRequired;
+      const isInitialDue = installmentAmounts.depositRemaining > 0;
       const dueStageText = isInitialDue
         ? 'before the event execution per your initial milestone deposit schedule'
         : 'after completion of the contracted event services per your final settlement schedule';
 
-      let reminderMessage = `Dear ${customerName}, our records show an outstanding balance of ${formattedETB} for booking ${booking.reference} (${booking.title}, scheduled for ${eventDateStr}). According to your payment schedule, this amount is due ${dueStageText}. Please contact Eventora Finance if you need assistance.`;
+      let reminderMessage = `Dear ${customerName}, our records show an outstanding balance of ${formattedETB} for booking ${booking.reference} (${booking.title}, scheduled for ${eventDateStr}). According to your payment schedule, this amount is due ${dueStageText}. Please contact AZRA Finance if you need assistance.`;
 
       if (customNote && customNote.trim()) {
         reminderMessage += ` Note from Finance: ${customNote.trim()}`;
@@ -1988,6 +2657,784 @@ class FinanceController {
           message: reminderMessage,
           sentAt: notification.createdAt
         }
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * GET /api/finance/bookings
+   * Grouped per-booking payment overview for the main Finance Payments dashboard.
+   */
+  static async getBookingsPaymentsOverview(req, res, next) {
+    try {
+      const {
+        branchId,
+        paymentStatus = 'ALL',
+        search = '',
+        sortBy = 'latestActivity',
+        sortOrder = 'desc',
+        page = '1',
+        limit = '10'
+      } = req.query;
+
+      const isDirector = req.user.role === ROLES.ADMIN_DIRECTOR;
+      if (!isDirector && !req.user.branchId) {
+        throw new AppError('Your account is not assigned to a branch.', 403, null, 'BRANCH_NOT_ASSIGNED');
+      }
+
+      const where = {
+        OR: [
+          { contracts: { some: {} } },
+          { payments: { some: {} } },
+          { chapaTransactions: { some: {} } }
+        ]
+      };
+
+      if (!isDirector) {
+        where.branchId = req.user.branchId;
+      } else if (branchId && branchId !== 'ALL') {
+        where.branchId = branchId;
+      }
+
+      if (search && search.trim()) {
+        const q = search.trim();
+        where.AND = [
+          {
+            OR: [
+              { reference: { contains: q } },
+              { title: { contains: q } },
+              { customer: { fullName: { contains: q } } },
+              { customer: { phone: { contains: q } } },
+              { customer: { email: { contains: q } } },
+              { branch: { name: { contains: q } } },
+              { payments: { some: { externalReference: { contains: q } } } },
+              { chapaTransactions: { some: { txRef: { contains: q } } } }
+            ]
+          }
+        ];
+      }
+
+      const [bookings, branches, unlinkedPendingAttemptsCount] = await Promise.all([
+        prisma.booking.findMany({
+          where,
+          include: {
+            branch: { select: { id: true, name: true, address: true } },
+            customer: { select: { id: true, fullName: true, email: true, phone: true } },
+            assignedCoordinator: { select: { id: true, fullName: true } },
+            contracts: {
+              orderBy: { version: 'desc' },
+              select: {
+                id: true,
+                version: true,
+                status: true,
+                totalAmount: true,
+                initialPaymentAmount: true,
+                finalPaymentAmount: true,
+                executedAt: true,
+                createdAt: true
+              }
+            },
+            payments: {
+              include: {
+                receipt: { select: { id: true, receiptNumber: true, issuedAt: true } },
+                chapaTransaction: { select: { id: true, txRef: true, status: true } }
+              },
+              orderBy: { createdAt: 'desc' }
+            },
+            chapaTransactions: {
+              orderBy: { createdAt: 'desc' },
+              select: {
+                id: true,
+                txRef: true,
+                amount: true,
+                paymentType: true,
+                status: true,
+                failureReason: true,
+                paymentId: true,
+                createdAt: true
+              }
+            },
+            refunds: {
+              where: { status: 'PROCESSED' },
+              select: { id: true, amount: true, originalPaymentId: true, status: true, processedAt: true }
+            }
+          }
+        }),
+        prisma.branch?.findMany
+          ? prisma.branch.findMany({
+              where: isDirector ? { isActive: true } : { id: req.user.branchId },
+              select: { id: true, name: true, address: true },
+              orderBy: { name: 'asc' }
+            })
+          : Promise.resolve([]),
+        prisma.chapaTransaction?.count
+          ? prisma.chapaTransaction.count({
+              where: {
+                paymentId: null,
+                status: { in: ['PENDING', 'PROCESSING'] },
+                ...(isDirector
+                  ? (branchId && branchId !== 'ALL' ? { booking: { branchId } } : {})
+                  : { booking: { branchId: req.user.branchId } })
+              }
+            })
+          : Promise.resolve(0)
+      ]);
+
+      const rows = bookings.map((b) => {
+        const activeContract = selectBookingContract(b.contracts || []);
+        const contractAmount = activeContract ? Number(activeContract.totalAmount) : 0;
+        const includeSandbox = shouldIncludeSandboxPayments(b);
+        const installmentAmounts = calculateInstallmentAmounts({
+          contract: activeContract || { totalAmount: contractAmount, initialPaymentAmount: 0 },
+          payments: b.payments || [],
+          refunds: b.refunds || [],
+          includeTestPayments: includeSandbox
+        });
+
+        const totalReceived = installmentAmounts.totalPaid;
+        const outstandingBalance = activeContract ? installmentAmounts.remainingBalance : 0;
+        const paymentProgress = contractAmount > 0
+          ? Math.min(100, Math.round((totalReceived / contractAmount) * 100))
+          : 0;
+
+        const pendingPayments = (b.payments || []).filter((p) =>
+          ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(p.status)
+        );
+        const verifiedPayments = dedupeVerifiedPayments(b.payments || [], {
+          includeTestPayments: includeSandbox
+        });
+        const rejectedPayments = (b.payments || []).filter((p) => p.status === 'REJECTED');
+        const unlinkedChapaAttempts = (b.chapaTransactions || []).filter((tx) => !tx.paymentId);
+        const pendingChapaAttempts = unlinkedChapaAttempts.filter((tx) =>
+          ['PENDING', 'PROCESSING'].includes(tx.status)
+        );
+        const pendingAmount = pendingPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+        let computedStatus = 'UNPAID';
+        if (contractAmount > 0 && outstandingBalance <= 0 && totalReceived > 0) {
+          computedStatus = 'PAID';
+        } else if (totalReceived > 0 && outstandingBalance > 0) {
+          computedStatus = 'PARTIALLY_PAID';
+        }
+
+        const timestamps = [
+          b.updatedAt,
+          ...(b.payments || []).map((p) => p.createdAt),
+          ...(b.chapaTransactions || []).map((tx) => tx.createdAt)
+        ]
+          .filter(Boolean)
+          .map((d) => new Date(d).getTime());
+        const latestActivityAt = timestamps.length ? new Date(Math.max(...timestamps)).toISOString() : b.createdAt;
+
+        return {
+          bookingId: b.id,
+          reference: b.reference,
+          title: b.title,
+          eventType: b.eventType,
+          eventDate: b.preferredDate,
+          eventStatus: b.eventStatus,
+          bookingStatus: b.status,
+          branch: b.branch
+            ? { id: b.branch.id, name: b.branch.name, address: b.branch.address || null, city: b.city || null }
+            : { id: null, name: b.city || 'Unassigned', address: null, city: b.city || null },
+          customer: b.customer || { id: null, fullName: 'Client', email: '', phone: '' },
+          assignedCoordinator: b.assignedCoordinator || null,
+          contract: activeContract
+            ? {
+                id: activeContract.id,
+                version: activeContract.version,
+                reference: `CNT-v${activeContract.version}`,
+                status: activeContract.status,
+                totalAmount: Number(activeContract.totalAmount),
+                initialPaymentAmount: Number(activeContract.initialPaymentAmount),
+                finalPaymentAmount: Number(activeContract.finalPaymentAmount)
+              }
+            : null,
+          contractAmount,
+          totalReceived,
+          outstandingBalance,
+          paymentProgress,
+          paymentStatus: computedStatus,
+          hasPendingReview: pendingPayments.length > 0,
+          pendingClaimsCount: pendingPayments.length,
+          pendingAmount,
+          pendingGatewayCount: pendingChapaAttempts.length,
+          verifiedPaymentsCount: verifiedPayments.length,
+          rejectedClaimsCount: rejectedPayments.length,
+          installmentsSummary: {
+            deposit: {
+              required: installmentAmounts.depositRequired,
+              paid: installmentAmounts.depositPaid,
+              remaining: installmentAmounts.depositRemaining,
+              status: installmentAmounts.depositRequired > 0 && installmentAmounts.depositRemaining <= 0
+                ? 'VERIFIED'
+                : pendingPayments.some((p) => p.paymentType === DEPOSIT_PAYMENT_TYPE)
+                ? 'PENDING_VERIFICATION'
+                : 'UNPAID'
+            },
+            finalBalance: {
+              required: installmentAmounts.finalBalanceRequired,
+              paid: installmentAmounts.finalBalancePaid,
+              remaining: Math.max(0, installmentAmounts.finalBalanceRequired - installmentAmounts.finalBalancePaid),
+              status: installmentAmounts.finalBalanceRequired > 0 && outstandingBalance <= 0
+                ? 'VERIFIED'
+                : pendingPayments.some((p) => p.paymentType === FINAL_BALANCE_PAYMENT_TYPE)
+                ? 'PENDING_VERIFICATION'
+                : isEventCompleted(b)
+                ? 'UNPAID'
+                : 'NOT_DUE'
+            }
+          },
+          latestActivityAt
+        };
+      });
+
+      const statusUpper = String(paymentStatus || 'ALL').toUpperCase();
+      let filtered = rows;
+      if (statusUpper === 'PENDING_REVIEW' || statusUpper === 'PENDING') {
+        filtered = rows.filter((r) => r.pendingClaimsCount > 0 || r.pendingGatewayCount > 0);
+      } else if (statusUpper === 'PAID') {
+        filtered = rows.filter((r) => r.paymentStatus === 'PAID');
+      } else if (statusUpper === 'PARTIALLY_PAID') {
+        filtered = rows.filter((r) => r.paymentStatus === 'PARTIALLY_PAID');
+      } else if (statusUpper === 'UNPAID') {
+        filtered = rows.filter((r) => r.paymentStatus === 'UNPAID');
+      }
+
+      const direction = String(sortOrder).toLowerCase() === 'asc' ? 1 : -1;
+      filtered.sort((left, right) => {
+        if (sortBy === 'customer') {
+          return direction * left.customer.fullName.localeCompare(right.customer.fullName);
+        }
+        if (sortBy === 'contractAmount') {
+          return direction * (left.contractAmount - right.contractAmount);
+        }
+        if (sortBy === 'totalReceived') {
+          return direction * (left.totalReceived - right.totalReceived);
+        }
+        if (sortBy === 'outstandingBalance') {
+          return direction * (left.outstandingBalance - right.outstandingBalance);
+        }
+        if (sortBy === 'eventDate') {
+          return direction * (new Date(left.eventDate || 0) - new Date(right.eventDate || 0));
+        }
+        // Prioritize bookings with pending review slightly or sort strictly by latestActivityAt
+        if (left.pendingClaimsCount !== right.pendingClaimsCount && sortBy === 'latestActivity') {
+          return right.pendingClaimsCount - left.pendingClaimsCount;
+        }
+        return direction * (new Date(left.latestActivityAt || 0) - new Date(right.latestActivityAt || 0));
+      });
+
+      const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+      const parsedLimit = Math.max(1, Math.min(100, parseInt(limit, 10) || 10));
+      const paginated = filtered.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit);
+
+      const summary = {
+        totalBookings: rows.length,
+        pendingVerificationBookings: rows.filter((r) => r.pendingClaimsCount > 0).length,
+        pendingClaimsCount: rows.reduce((sum, r) => sum + r.pendingClaimsCount, 0),
+        pendingAmount: rows.reduce((sum, r) => sum + r.pendingAmount, 0),
+        partiallyPaidBookings: rows.filter((r) => r.paymentStatus === 'PARTIALLY_PAID').length,
+        paidInFullBookings: rows.filter((r) => r.paymentStatus === 'PAID').length,
+        unpaidBookings: rows.filter((r) => r.paymentStatus === 'UNPAID').length,
+        unlinkedPendingAttemptsCount,
+        totalContractValue: rows.reduce((sum, r) => sum + r.contractAmount, 0),
+        totalReceived: rows.reduce((sum, r) => sum + r.totalReceived, 0),
+        totalOutstanding: rows.reduce((sum, r) => sum + r.outstandingBalance, 0)
+      };
+
+      return sendSuccess(res, 200, 'Grouped booking payments retrieved successfully.', {
+        bookings: paginated,
+        summary,
+        branches,
+        pagination: {
+          total: filtered.length,
+          page: parsedPage,
+          limit: parsedLimit,
+          totalPages: Math.max(1, Math.ceil(filtered.length / parsedLimit))
+        }
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * GET /api/finance/bookings/:bookingId/details
+   * Full Finance breakdown for one booking: contract, separated 50%/50% installments,
+   * transaction attempt history, historical receipts, and payment claim audit trail.
+   */
+  static async getBookingPaymentDetails(req, res, next) {
+    try {
+      const { bookingId } = req.params;
+      const isDirector = req.user.role === ROLES.ADMIN_DIRECTOR;
+
+      const booking = await prisma.booking.findUnique({
+        where: { id: bookingId },
+        include: {
+          branch: { select: { id: true, name: true, address: true } },
+          customer: { select: { id: true, fullName: true, email: true, phone: true } },
+          assignedCoordinator: { select: { id: true, fullName: true, email: true, phone: true } },
+          package: { select: { name: true } },
+          items: { select: { service: { select: { name: true } } } },
+          contracts: {
+            orderBy: { version: 'desc' },
+            select: {
+              id: true,
+              version: true,
+              status: true,
+              totalAmount: true,
+              initialPaymentAmount: true,
+              finalPaymentAmount: true,
+              currency: true,
+              executedAt: true,
+              createdAt: true,
+              serviceSnapshots: { select: { serviceTitle: true } }
+            }
+          },
+          quotations: {
+            where: { status: 'ACCEPTED' },
+            orderBy: { version: 'desc' },
+            take: 1,
+            select: { lineItems: { select: { serviceTitle: true } } }
+          },
+          payments: {
+            include: {
+              submittedBy: { select: { id: true, fullName: true, email: true, phone: true } },
+              receipt: true,
+              chapaTransaction: true,
+              verification: {
+                include: { verifiedBy: { select: { id: true, fullName: true, role: true } } }
+              }
+            },
+            orderBy: { createdAt: 'desc' }
+          },
+          chapaTransactions: {
+            include: {
+              customer: { select: { id: true, fullName: true, email: true, phone: true } },
+              payment: { select: { id: true, status: true } }
+            },
+            orderBy: { createdAt: 'desc' }
+          },
+          refunds: {
+            where: { status: 'PROCESSED' },
+            orderBy: { createdAt: 'desc' }
+          }
+        }
+      });
+
+      if (!booking) {
+        throw new AppError('Booking not found.', 404);
+      }
+
+      if (!isDirector && (!req.user.branchId || booking.branchId !== req.user.branchId)) {
+        throw new AppError('Access denied: this booking belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
+
+      const activeContract = selectBookingContract(booking.contracts || []);
+      const includeSandbox = shouldIncludeSandboxPayments(booking);
+      const installmentAmounts = calculateInstallmentAmounts({
+        contract: activeContract || { totalAmount: 0, initialPaymentAmount: 0 },
+        payments: booking.payments || [],
+        refunds: booking.refunds || [],
+        includeTestPayments: includeSandbox
+      });
+      const verifiedPayments = dedupeVerifiedPayments(booking.payments || [], {
+        includeTestPayments: includeSandbox
+      });
+
+      const paymentIds = (booking.payments || []).map((p) => p.id);
+      const chapaIds = (booking.chapaTransactions || []).map((t) => t.id);
+      const receiptIds = (booking.payments || []).map((p) => p.receipt?.id).filter(Boolean);
+
+      const [relatedAuditLogs, companyIdentity, bookingAdjustments] = await Promise.all([
+        prisma.auditLog?.findMany
+          ? prisma.auditLog.findMany({
+              where: {
+                OR: [
+                  ...(paymentIds.length ? [{ entity: 'Payment', entityId: { in: paymentIds } }] : []),
+                  ...(chapaIds.length ? [{ entity: 'ChapaTransaction', entityId: { in: chapaIds } }] : []),
+                  ...(receiptIds.length ? [{ entity: 'Receipt', entityId: { in: receiptIds } }] : []),
+                  { entity: 'Booking', entityId: booking.id }
+                ]
+              },
+              include: { actor: { select: { id: true, fullName: true, role: true } } },
+              orderBy: { timestamp: 'desc' }
+            })
+          : Promise.resolve([]),
+        resolveReceiptCompanyIdentity(),
+        prisma.financialAdjustment?.findMany
+          ? prisma.financialAdjustment.findMany({
+              where: { bookingId },
+              orderBy: { createdAt: 'desc' }
+            }).catch(() => [])
+          : Promise.resolve([])
+      ]);
+
+      const auditLogsByEntityKey = new Map();
+      relatedAuditLogs.forEach((entry) => {
+        const key = `${entry.entity}:${entry.entityId}`;
+        if (!auditLogsByEntityKey.has(key)) auditLogsByEntityKey.set(key, []);
+        auditLogsByEntityKey.get(key).push({
+          id: entry.id,
+          action: entry.action,
+          entity: entry.entity,
+          entityId: entry.entityId,
+          reason: entry.reason,
+          priorState: entry.priorState,
+          newState: entry.newState,
+          timestamp: entry.timestamp || entry.createdAt,
+          actor: entry.actor || null
+        });
+      });
+
+      const receiptPayloadCache = new Map();
+      const getReceiptForPayment = (payment) => {
+        if (!payment?.receipt || payment.status !== 'VERIFIED') return null;
+        if (!receiptPayloadCache.has(payment.id)) {
+          receiptPayloadCache.set(
+            payment.id,
+            buildReceiptPayload({
+              receipt: payment.receipt,
+              payment,
+              booking,
+              companyIdentity,
+              isFinanceViewer: true
+            })
+          );
+        }
+        return receiptPayloadCache.get(payment.id);
+      };
+
+      const matchesStage = (item, targetType) => {
+        try {
+          return normalizePaymentType(item?.paymentType) === targetType;
+        } catch {
+          return targetType === DEPOSIT_PAYMENT_TYPE;
+        }
+      };
+
+      const eventCompleted = isEventCompleted(booking);
+      const buildInstallmentCard = (stageType, label, requiredAmount, paidAmount, remainingAmount) => {
+        const stagePayments = (booking.payments || []).filter((p) => matchesStage(p, stageType));
+        const verifiedForStage = verifiedPayments.filter((p) => matchesStage(p, stageType));
+        const pendingForStage = stagePayments.filter((p) =>
+          ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(p.status)
+        );
+        const rejectedForStage = stagePayments.filter((p) => p.status === 'REJECTED');
+        const stageChapa = (booking.chapaTransactions || []).filter(
+          (tx) => !tx.paymentId && matchesStage(tx, stageType)
+        );
+        const pendingGateway = stageChapa.filter((tx) => ['PENDING', 'PROCESSING'].includes(tx.status));
+
+        let status = 'UNPAID';
+        let statusLabel = 'Awaiting Payment';
+        if (verifiedForStage.length > 0 && remainingAmount <= 0) {
+          status = 'VERIFIED';
+          statusLabel = 'Verified';
+        } else if (pendingForStage.length > 0) {
+          status = 'PENDING_VERIFICATION';
+          statusLabel = 'Awaiting Finance Review';
+        } else if (verifiedForStage.length > 0) {
+          status = 'PARTIALLY_PAID';
+          statusLabel = 'Partially Paid';
+        } else if (pendingGateway.length > 0) {
+          status = 'GATEWAY_PENDING';
+          statusLabel = 'Awaiting Gateway Confirmation';
+        } else if (rejectedForStage.length > 0) {
+          status = 'REJECTED';
+          statusLabel = 'Rejected';
+        } else if (stageType === FINAL_BALANCE_PAYMENT_TYPE && !eventCompleted) {
+          status = 'NOT_DUE';
+          statusLabel = 'Due After Event Completion';
+        }
+
+        const primaryPayment =
+          verifiedForStage[0] || pendingForStage[0] || rejectedForStage[0] || stagePayments[0] || null;
+        const pendingPayment = pendingForStage[0] || null;
+        const receiptPayment = verifiedForStage.find((p) => p.receipt) || null;
+        const receiptPayload = receiptPayment ? getReceiptForPayment(receiptPayment) : null;
+
+        return {
+          key: stageType,
+          label,
+          amountRequired: requiredAmount,
+          amountPaid: paidAmount,
+          amountRemaining: remainingAmount,
+          status,
+          statusLabel,
+          paymentDate: primaryPayment
+            ? primaryPayment.paymentDate || primaryPayment.verification?.verifiedAt || primaryPayment.createdAt
+            : null,
+          method: primaryPayment?.paymentMethod || stageChapa[0]?.paymentMethod || null,
+          transactionReference:
+            primaryPayment?.externalReference ||
+            primaryPayment?.chapaTransaction?.txRef ||
+            stageChapa[0]?.txRef ||
+            null,
+          primaryPaymentId: primaryPayment?.id || null,
+          pendingPaymentId: pendingPayment?.id || null,
+          canVerify: Boolean(
+            pendingPayment &&
+              (pendingPayment.paymentMethod !== 'CHAPA' ||
+                pendingPayment.chapaTransaction?.status === 'GATEWAY_VERIFIED')
+          ),
+          canReject: Boolean(pendingPayment),
+          hasReceipt: Boolean(receiptPayload),
+          receiptNumber: receiptPayload?.receiptNumber || null,
+          receiptPaymentId: receiptPayment?.id || null,
+          receipt: receiptPayload,
+          verifiedBy: verifiedForStage[0]?.verification?.verifiedBy?.fullName || null,
+          verifiedAt: verifiedForStage[0]?.verification?.verifiedAt || null,
+          attemptsCount: stagePayments.length + stageChapa.length
+        };
+      };
+
+      const initialDeposit = buildInstallmentCard(
+        DEPOSIT_PAYMENT_TYPE,
+        'Initial Deposit – 50%',
+        installmentAmounts.depositRequired,
+        installmentAmounts.depositPaid,
+        installmentAmounts.depositRemaining
+      );
+
+      const finalBalanceRemaining = Math.max(
+        0,
+        Math.min(
+          installmentAmounts.remainingBalance,
+          installmentAmounts.finalBalanceRequired - installmentAmounts.finalBalancePaid
+        )
+      );
+      const finalBalance = buildInstallmentCard(
+        FINAL_BALANCE_PAYMENT_TYPE,
+        'Final Balance – 50%',
+        installmentAmounts.finalBalanceRequired,
+        installmentAmounts.finalBalancePaid,
+        finalBalanceRemaining
+      );
+
+      const buildClaimAudit = (payment) => {
+        const paymentLogs = auditLogsByEntityKey.get(`Payment:${payment.id}`) || [];
+        const chapaLogs = payment.chapaTransaction?.id
+          ? auditLogsByEntityKey.get(`ChapaTransaction:${payment.chapaTransaction.id}`) || []
+          : [];
+        const receiptLogs = payment.receipt?.id
+          ? auditLogsByEntityKey.get(`Receipt:${payment.receipt.id}`) || []
+          : [];
+        const combinedLogs = [...paymentLogs, ...chapaLogs, ...receiptLogs].sort(
+          (a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0)
+        );
+        const amountReviewLog = paymentLogs.find((l) => l.action === 'PAYMENT_AMOUNT_REVIEW_REQUIRED') || null;
+        const hasSeparateCustomerClaim = Boolean(
+          payment.evidenceDocument &&
+            !String(payment.evidenceDocument).startsWith('CHAPA_VERIFIED:')
+        );
+
+        return {
+          hasSeparateCustomerClaim,
+          submittedBy: payment.submittedBy || booking.customer || null,
+          submittedAt: payment.createdAt,
+          paymentDate: payment.paymentDate,
+          paymentMethod: payment.paymentMethod,
+          externalReference: payment.externalReference,
+          evidenceDocument: payment.evidenceDocument || null,
+          gatewayVerification: payment.chapaTransaction
+            ? {
+                provider: 'Chapa',
+                txRef: payment.chapaTransaction.txRef,
+                chapaReference: payment.chapaTransaction.chapaReference,
+                status: payment.chapaTransaction.status,
+                verifiedAt: payment.chapaTransaction.verifiedAt,
+                failureReason: payment.chapaTransaction.failureReason,
+                verificationData: payment.chapaTransaction.verificationData || null
+              }
+            : null,
+          financeReview: {
+            officerName: payment.verification?.verifiedBy?.fullName || null,
+            officerRole: payment.verification?.verifiedBy?.role || null,
+            decision:
+              payment.status === 'VERIFIED'
+                ? 'APPROVED'
+                : payment.status === 'REJECTED'
+                ? 'REJECTED'
+                : 'PENDING',
+            verifiedAt: payment.verification?.verifiedAt || null,
+            rejectionReason: payment.verification?.rejectionReason || null,
+            notes: payment.verification?.notes || null
+          },
+          amountReview: payment.chapaTransaction?.verificationData?.amountReview || (
+            amountReviewLog
+              ? {
+                  ...(amountReviewLog.newState || {}),
+                  reasonText: amountReviewLog.reason,
+                  flaggedAt: amountReviewLog.timestamp
+                }
+              : null
+          ),
+          auditLogs: combinedLogs
+        };
+      };
+
+      const paymentHistoryRows = (booking.payments || []).map((p) => {
+        const receiptPayload = getReceiptForPayment(p);
+        return {
+          id: p.id,
+          recordKind: 'PAYMENT',
+          paymentId: p.id,
+          chapaTransactionId: p.chapaTransaction?.id || null,
+          installmentType: p.paymentType,
+          installmentLabel: formatReceiptInstallment(p.paymentType),
+          amount: Number(p.amount),
+          currency: p.currency || 'ETB',
+          method: p.paymentMethod,
+          transactionReference: p.externalReference || p.chapaTransaction?.txRef || null,
+          externalReference: p.externalReference,
+          txRef: p.chapaTransaction?.txRef || null,
+          chapaReference: p.chapaTransaction?.chapaReference || null,
+          status: p.status,
+          gatewayStatus: p.chapaTransaction?.status || null,
+          submittedAt: p.createdAt,
+          paymentDate: p.paymentDate,
+          verifiedAt: p.verification?.verifiedAt || null,
+          verifiedBy: p.verification?.verifiedBy?.fullName || null,
+          rejectionReason: p.verification?.rejectionReason || null,
+          receiptNumber: receiptPayload?.receiptNumber || null,
+          hasReceipt: Boolean(receiptPayload),
+          receipt: receiptPayload,
+          canVerify:
+            ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(p.status) &&
+            (p.paymentMethod !== 'CHAPA' || p.chapaTransaction?.status === 'GATEWAY_VERIFIED'),
+          canReject: ['SUBMITTED', 'UNDER_REVIEW', 'PENDING'].includes(p.status),
+          canCheckChapa: false,
+          claimAudit: buildClaimAudit(p)
+        };
+      });
+
+      const unlinkedAttemptRows = (booking.chapaTransactions || [])
+        .filter((tx) => !tx.paymentId)
+        .map((tx) => ({
+          id: `chapa-${tx.id}`,
+          recordKind: 'GATEWAY_ATTEMPT',
+          paymentId: null,
+          chapaTransactionId: tx.id,
+          installmentType: tx.paymentType,
+          installmentLabel: formatReceiptInstallment(tx.paymentType),
+          amount: Number(tx.amount),
+          currency: tx.currency || 'ETB',
+          method: 'CHAPA',
+          transactionReference: tx.txRef,
+          externalReference: null,
+          txRef: tx.txRef,
+          chapaReference: tx.chapaReference || null,
+          status: tx.status,
+          gatewayStatus: tx.status,
+          submittedAt: tx.createdAt,
+          paymentDate: tx.createdAt,
+          verifiedAt: tx.verifiedAt || null,
+          verifiedBy: null,
+          rejectionReason: tx.failureReason || null,
+          receiptNumber: null,
+          hasReceipt: false,
+          receipt: null,
+          canVerify: false,
+          canReject: false,
+          canCheckChapa: ['PENDING', 'PROCESSING'].includes(tx.status),
+          claimAudit: {
+            hasSeparateCustomerClaim: false,
+            submittedBy: tx.customer || booking.customer || null,
+            submittedAt: tx.createdAt,
+            paymentDate: tx.createdAt,
+            paymentMethod: 'CHAPA',
+            externalReference: tx.txRef,
+            evidenceDocument: null,
+            gatewayVerification: {
+              provider: 'Chapa',
+              txRef: tx.txRef,
+              chapaReference: tx.chapaReference || null,
+              status: tx.status,
+              verifiedAt: tx.verifiedAt || null,
+              failureReason: tx.failureReason || null,
+              verificationData: tx.verificationData || null
+            },
+            financeReview: {
+              officerName: null,
+              officerRole: null,
+              decision: 'PENDING',
+              verifiedAt: null,
+              rejectionReason: tx.failureReason || null,
+              notes: null
+            },
+            amountReview: null,
+            auditLogs: auditLogsByEntityKey.get(`ChapaTransaction:${tx.id}`) || []
+          }
+        }));
+
+      const transactionHistory = [...paymentHistoryRows, ...unlinkedAttemptRows].sort(
+        (left, right) => new Date(right.submittedAt || 0) - new Date(left.submittedAt || 0)
+      );
+
+      const contractAmount = activeContract ? Number(activeContract.totalAmount) : 0;
+      const totalReceived = installmentAmounts.totalPaid;
+      const outstandingBalance = activeContract ? installmentAmounts.remainingBalance : 0;
+      const paymentProgress = contractAmount > 0
+        ? Math.min(100, Math.round((totalReceived / contractAmount) * 100))
+        : 0;
+
+      const paymentStatus = contractAmount > 0 && outstandingBalance <= 0 && totalReceived > 0
+        ? 'PAID'
+        : totalReceived > 0 && outstandingBalance > 0
+        ? 'PARTIALLY_PAID'
+        : 'UNPAID';
+
+      return sendSuccess(res, 200, 'Booking payment details retrieved successfully.', {
+        booking: {
+          id: booking.id,
+          reference: booking.reference,
+          title: booking.title,
+          eventType: booking.eventType,
+          eventDate: booking.preferredDate,
+          eventStatus: booking.eventStatus,
+          bookingStatus: booking.status,
+          city: booking.city,
+          locationName: booking.locationName,
+          guestCount: booking.guestCount,
+          isUrgent: Boolean(booking.isUrgent),
+          customer: booking.customer || null,
+          branch: booking.branch
+            ? { id: booking.branch.id, name: booking.branch.name, address: booking.branch.address || null, city: booking.city || null }
+            : { id: null, name: booking.city || 'Unassigned', address: null, city: booking.city || null },
+          assignedCoordinator: booking.assignedCoordinator || null
+        },
+        contract: activeContract
+          ? {
+              id: activeContract.id,
+              version: activeContract.version,
+              reference: `CNT-v${activeContract.version}`,
+              status: activeContract.status,
+              totalAmount: Number(activeContract.totalAmount),
+              initialPaymentAmount: Number(activeContract.initialPaymentAmount),
+              finalPaymentAmount: Number(activeContract.finalPaymentAmount),
+              executedAt: activeContract.executedAt,
+              createdAt: activeContract.createdAt
+            }
+          : null,
+        summary: {
+          contractAmount,
+          totalReceived,
+          outstandingBalance,
+          paymentProgress,
+          paymentStatus,
+          totalRefunded: (booking.refunds || []).reduce((sum, r) => sum + Number(r.amount || 0), 0),
+          adjustmentsCount: bookingAdjustments.length
+        },
+        installments: {
+          initialDeposit,
+          finalBalance
+        },
+        transactionHistory,
+        bookingAuditLogs: auditLogsByEntityKey.get(`Booking:${booking.id}`) || []
       });
     } catch (err) {
       next(err);

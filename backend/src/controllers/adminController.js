@@ -1,13 +1,65 @@
 const { prisma } = require('../config/prisma');
+const config = require('../config/env');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const { sendSuccess, AppError } = require('../utils/response');
-const { ROLES } = require('../config/roles');
+const { ROLES, STAFF_ROLES } = require('../config/roles');
 const approvalService = require('../services/approvalService');
 const BookingWorkflowService = require('../services/bookingWorkflowService');
 const BookingExpiryScheduler = require('../services/bookingExpiryScheduler');
+const employeeAccountRecoveryService = require('../services/employeeAccountRecoveryService');
+const employeeBranchAssignmentService = require('../services/employeeBranchAssignmentService');
 const logger = require('../utils/logger');
+const {
+  calculateInstallmentAmounts,
+  shouldIncludeSandboxPayments
+} = require('../services/paymentInstallmentRules');
 
 class AdminController {
+  static calculateFinancialMetrics(payments, bookings) {
+    const includeSandbox = config.nodeEnv !== 'production' && config.nodeEnv !== 'test';
+    const testPayments = payments.filter((payment) => payment.environment === 'TEST');
+    const realPayments = includeSandbox
+      ? payments
+      : payments.filter((payment) => payment.environment !== 'TEST');
+    const verifiedPayments = realPayments.filter((payment) => payment.status === 'VERIFIED');
+    const testVerifiedPayments = testPayments.filter((payment) => payment.status === 'VERIFIED');
+    const testPendingPayments = testPayments.filter((payment) =>
+      ['SUBMITTED', 'UNDER_REVIEW'].includes(payment.status)
+    );
+
+    const outstandingBalances = bookings.reduce((total, booking) => {
+      if (!['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'].includes(booking.status)) {
+        return total;
+      }
+
+      const signedContract = booking.contracts?.find((contract) => contract.status === 'SIGNED');
+      const target = signedContract
+        ? parseFloat(signedContract.totalAmount)
+        : booking.quotations?.[0]
+          ? parseFloat(booking.quotations[0].totalAmount)
+          : parseFloat(booking.budgetEstimate) || 0;
+      const paid = verifiedPayments
+        .filter((payment) => payment.bookingId === booking.id)
+        .reduce((sum, payment) => sum + (parseFloat(payment.amount) || 0), 0);
+      return total + Math.max(0, target - paid);
+    }, 0);
+
+    return {
+      totalVerifiedRevenue: verifiedPayments.reduce((sum, payment) =>
+        sum + (parseFloat(payment.amount) || 0), 0),
+      outstandingBalances,
+      totalPaymentsRecorded: payments.length,
+      verifiedPaymentsCount: verifiedPayments.length,
+      testModeCount: testPayments.length,
+      testModeRevenue: testVerifiedPayments.reduce((sum, payment) =>
+        sum + (parseFloat(payment.amount) || 0), 0),
+      testModePending: testPendingPayments.reduce((sum, payment) =>
+        sum + (parseFloat(payment.amount) || 0), 0),
+      testModeVerifiedPaymentsCount: testVerifiedPayments.length
+    };
+  }
+
   /**
    * 1. GET /api/admin/dashboard
    * 8 KPI Summary Cards & 9 Detailed Sections
@@ -79,24 +131,18 @@ class AdminController {
         })
       ]);
 
-      // 2. Approvals list from approval service (safe, resilient handling)
-      let approvalsData = { approvals: [], counts: { total: 0, pending: 0, approved: 0, rejected: 0, infoRequested: 0 } };
-      let allApprovals = { approvals: [], counts: { total: 0, pending: 0, approved: 0, rejected: 0, infoRequested: 0 } };
-      try {
-        if (typeof approvalService?.listApprovals === 'function') {
-          approvalsData = await approvalService.listApprovals({ status: 'PENDING', limit: 5 });
-          allApprovals = await approvalService.listApprovals({ limit: 100 });
-        } else if (typeof approvalService?.list === 'function') {
-          const list = await approvalService.list({ status: 'PENDING', limit: 5 });
-          approvalsData = { approvals: list || [], counts: { total: list?.length || 0, pending: list?.length || 0 } };
-          const fullList = await approvalService.list({ limit: 100 });
-          allApprovals = { approvals: fullList || [], counts: { total: fullList?.length || 0, pending: fullList?.filter((x) => x.status === 'PENDING').length || 0 } };
-        }
-      } catch (err) {
-        logger.warn('Failed to retrieve approvals for executive dashboard:', err.message);
+      // 2. Pending management approvals
+      let approvalsData;
+      if (typeof approvalService?.listApprovals === 'function') {
+        approvalsData = await approvalService.listApprovals({ status: 'PENDING', limit: 5 });
+      } else if (typeof approvalService?.list === 'function') {
+        const approvals = await approvalService.list({ status: 'PENDING', limit: 5 });
+        approvalsData = { approvals, counts: { pending: approvals.length } };
+      } else {
+        throw new Error('Approval service does not provide a supported list method.');
       }
 
-      // 3. KPI Calculations (Exclude TEST payments)
+      // 3. KPI Calculations
       const totalBookings = allBookings.length;
       const confirmedBookings = allBookings.filter((b) =>
         ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'CONTRACT_PENDING'].includes(b.status)
@@ -120,27 +166,113 @@ class AdminController {
       const completedEvents = allBookings.filter((b) => b.status === 'COMPLETED').length;
 
       // Financials: Verified Revenue
-      let totalVerifiedRevenue = 0;
-      payments.forEach((p) => {
-        if (p.status === 'VERIFIED') {
-          totalVerifiedRevenue += parseFloat(p.amount) || 0;
-        }
-      });
-
-      // Outstanding Customer Balances
-      let outstandingBalances = 0;
-      allBookings.forEach((b) => {
-        if (['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'].includes(b.status)) {
-          const target = b.quotations[0] ? parseFloat(b.quotations[0].totalAmount) : parseFloat(b.budgetEstimate) || 0;
-          const paid = payments
-            .filter((p) => p.bookingId === b.id && p.status === 'VERIFIED')
-            .reduce((acc, curr) => acc + (parseFloat(curr.amount) || 0), 0);
-          const balance = target - paid;
-          if (balance > 0) outstandingBalances += balance;
-        }
-      });
+      const financialMetrics = AdminController.calculateFinancialMetrics(payments, allBookings);
+      const {
+        totalVerifiedRevenue,
+        outstandingBalances
+      } = financialMetrics;
 
       const pendingApprovalsCount = approvalsData.counts?.pending || 0;
+
+      // Urgent Funeral Support requests & Overdue / Late-Signing / Payment Exception oversight
+      const urgentFuneralBookings = allBookings
+        .filter(
+          (b) =>
+            !['CANCELLED', 'EXPIRED', 'COMPLETED'].includes(b.status) &&
+            BookingWorkflowService.isFuneralSupportCategory(b.eventType) &&
+            (b.isUrgent || BookingWorkflowService.isWithinInitialPaymentCutoffWindow(b.preferredDate, now))
+        )
+        .map((b) => ({
+          id: b.id,
+          reference: b.reference,
+          title: b.title,
+          eventType: b.eventType,
+          preferredDate: b.preferredDate,
+          startTime: b.startTime,
+          daysUntilEvent: BookingWorkflowService.getDaysUntilEventEAT(b.preferredDate, now),
+          status: b.status,
+          paymentPosition: b.paymentPosition,
+          expeditedPaymentApproved: Boolean(b.expeditedPaymentApproved),
+          expeditedPaymentReason: b.expeditedPaymentReason || null,
+          expeditedPaymentAt: b.expeditedPaymentAt || null,
+          customer: b.customer,
+          coordinator: b.assignedCoordinator?.fullName || 'Unassigned',
+          contract: b.contracts?.[0] || null
+        }));
+
+      const overdueContractsList = [];
+      allBookings.forEach((b) => {
+        if (['CANCELLED', 'EXPIRED', 'COMPLETED'].includes(b.status)) return;
+        const latestCt = b.contracts?.[0];
+        if (!latestCt || ['SIGNED', 'CANCELLED', 'VOIDED', 'REJECTED', 'SUPERSEDED'].includes(latestCt.status)) return;
+        const dl = BookingWorkflowService.computeContractDeadlineState({ ...latestCt, booking: b }, now);
+        if (dl?.isOverdue || latestCt.deadlineStatus === 'OVERDUE' || latestCt.lateSigningExceptionApproved) {
+          overdueContractsList.push({
+            id: latestCt.id,
+            contractCode: latestCt.contractCode || 'Contract reference unavailable',
+            bookingId: b.id,
+            bookingReference: b.reference,
+            bookingTitle: b.title,
+            eventType: b.eventType,
+            preferredDate: b.preferredDate,
+            bookingStatus: b.status,
+            contractStatus: latestCt.status,
+            signingDeadlineAt: dl?.signingDeadlineAt || latestCt.signingDeadlineAt,
+            deadlineDayEAT: dl?.deadlineDayEAT || null,
+            deadlineStatus: dl?.deadlineStatus || latestCt.deadlineStatus,
+            isOverdue: Boolean(dl?.isOverdue),
+            lateSigningExceptionApproved: Boolean(latestCt.lateSigningExceptionApproved),
+            lateSigningExceptionStatus: latestCt.lateSigningExceptionStatus || null,
+            lateSigningExceptionReason: latestCt.lateSigningExceptionReason || null,
+            lateSigningExceptionAt: latestCt.lateSigningExceptionAt || null,
+            customer: b.customer,
+            coordinator: b.assignedCoordinator?.fullName || 'Unassigned'
+          });
+        }
+      });
+
+      const exceptionalPaymentCandidates = allBookings
+        .filter((b) => {
+          if (['CANCELLED', 'EXPIRED', 'COMPLETED'].includes(b.status)) return false;
+          if (b.paymentPosition === 'PAID') return false;
+          const insideCutoff = b.preferredDate
+            ? BookingWorkflowService.isWithinInitialPaymentCutoffWindow(b.preferredDate, now)
+            : false;
+          const isUrgentFuneral = BookingWorkflowService.isFuneralSupportCategory(b.eventType) && Boolean(b.isUrgent);
+          return insideCutoff || isUrgentFuneral || Boolean(b.expeditedPaymentApproved);
+        })
+        .map((b) => ({
+          id: b.id,
+          reference: b.reference,
+          title: b.title,
+          eventType: b.eventType,
+          preferredDate: b.preferredDate,
+          daysUntilEvent: BookingWorkflowService.getDaysUntilEventEAT(b.preferredDate, now),
+          isUrgent: Boolean(b.isUrgent),
+          bookingStatus: b.status,
+          paymentPosition: b.paymentPosition,
+          expeditedPaymentApproved: Boolean(b.expeditedPaymentApproved || BookingWorkflowService.hasRushPaymentApproval(b)),
+          expeditedPaymentReason: b.expeditedPaymentReason || null,
+          expeditedPaymentAt: b.expeditedPaymentAt || null,
+          customer: b.customer,
+          coordinator: b.assignedCoordinator?.fullName || 'Unassigned'
+        }));
+
+      const exceptionHistory = await prisma.auditLog.findMany({
+        where: {
+          action: {
+            in: [
+              'CONTRACT_LATE_SIGNING_EXCEPTION_APPROVED',
+              'CONTRACT_LATE_SIGNING_EXCEPTION_REJECTED',
+              'EXPEDITED_PAYMENT_EXCEPTION_APPROVED',
+              'EXPEDITED_PAYMENT_EXCEPTION_REJECTED'
+            ]
+          }
+        },
+        orderBy: { timestamp: 'desc' },
+        take: 25,
+        include: { actor: { select: { id: true, fullName: true, role: true } } }
+      });
 
       // 4. Detailed Sections formatting
       // Section 1: Booking Performance Overview
@@ -164,7 +296,9 @@ class AdminController {
         .map((b) => {
           const totalMilestones = b.milestones?.length || 0;
           const completedMilestones = b.milestones?.filter((m) => m.isCompleted)?.length || 0;
-          const progress = totalMilestones > 0 ? Math.round((completedMilestones / totalMilestones) * 100) : 0;
+          const progress = totalMilestones > 0
+            ? Math.round((completedMilestones / totalMilestones) * 100)
+            : null;
           return {
             id: b.id,
             reference: b.reference,
@@ -196,10 +330,7 @@ class AdminController {
 
       // Section 5: Financial Performance Summary
       const financialSummary = {
-        totalVerifiedRevenue,
-        outstandingBalances,
-        totalPaymentsRecorded: payments.length,
-        verifiedPaymentsCount: payments.filter((p) => p.status === 'VERIFIED').length
+        ...financialMetrics
       };
 
       // Section 6: Employee Task Progress
@@ -235,7 +366,7 @@ class AdminController {
         id: r.id,
         rating: r.rating,
         comment: r.comment,
-        customerName: r.customer?.fullName || 'Verified Client',
+        customerName: r.customer?.fullName || 'Customer record unavailable',
         createdAt: r.createdAt
       }));
 
@@ -257,7 +388,13 @@ class AdminController {
           completedEvents,
           totalVerifiedRevenue,
           outstandingBalances,
-          pendingApprovals: pendingApprovalsCount
+          testModeCount: financialMetrics.testModeCount,
+          testModeRevenue: financialMetrics.testModeRevenue,
+          testModePending: financialMetrics.testModePending,
+          pendingApprovals: pendingApprovalsCount,
+          urgentFuneralCount: urgentFuneralBookings.length,
+          overdueContractsCount: overdueContractsList.filter((c) => c.isOverdue && !c.lateSigningExceptionApproved).length,
+          exceptionalPaymentCount: exceptionalPaymentCandidates.length
         },
         sections: {
           bookingsByStatus,
@@ -265,6 +402,10 @@ class AdminController {
           activeEventsList,
           recentActivities,
           pendingApprovalsList,
+          urgentFuneralBookings,
+          overdueContractsList,
+          exceptionalPaymentCandidates,
+          exceptionHistory,
           financialSummary,
           employeeTaskProgress,
           partnerCoordination,
@@ -311,7 +452,7 @@ class AdminController {
             assignedCoordinator: { select: { id: true, fullName: true, phone: true } },
             quotations: { orderBy: { version: 'desc' }, take: 1 },
             contracts: { orderBy: { version: 'desc' }, take: 1 },
-            payments: { where: { status: 'VERIFIED' } }
+            payments: { where: { status: 'VERIFIED', environment: { not: 'TEST' } } }
           },
           orderBy: { createdAt: 'desc' },
           skip,
@@ -334,8 +475,21 @@ class AdminController {
         const outstanding = agreedTotal - totalPaid;
 
         // Determine delay/problematic flags
+        const latestCt = b.contracts?.[0] || null;
+        const ctDeadline = latestCt
+          ? BookingWorkflowService.computeContractDeadlineState({ ...latestCt, booking: b }, now)
+          : null;
+        const isUrgentFuneral = Boolean(
+          BookingWorkflowService.isFuneralSupportCategory(b.eventType) &&
+            (b.isUrgent || BookingWorkflowService.isWithinInitialPaymentCutoffWindow(b.preferredDate, now))
+        );
+
         let issueFlag = null;
-        if (b.status === 'REQUESTED') {
+        if (isUrgentFuneral && !['CANCELLED', 'EXPIRED', 'COMPLETED'].includes(b.status)) {
+          issueFlag = 'URGENT Funeral Support (<7d)';
+        } else if (ctDeadline?.isOverdue && !latestCt?.lateSigningExceptionApproved) {
+          issueFlag = 'OVERDUE Contract Deadline';
+        } else if (b.status === 'REQUESTED') {
           const daysOld = Math.floor((now - new Date(b.createdAt)) / (1000 * 60 * 60 * 24));
           if (daysOld >= 3) {
             issueFlag = 'Pending Review > 3 Days';
@@ -352,10 +506,17 @@ class AdminController {
           title: b.title,
           customer: b.customer,
           eventType: b.eventType,
+          isUrgent: isUrgentFuneral,
           preferredDate: b.preferredDate,
+          startTime: b.startTime,
           guestCount: b.guestCount,
           bookingStatus: b.status,
-          contractStatus: b.contracts[0]?.status || 'NO_CONTRACT',
+          contractId: latestCt?.id || null,
+          contractStatus: latestCt?.status || 'NO_CONTRACT',
+          contractDeadlineStatus: ctDeadline?.deadlineStatus || latestCt?.deadlineStatus || null,
+          contractDeadlineDayEAT: ctDeadline?.deadlineDayEAT || null,
+          lateSigningExceptionApproved: Boolean(latestCt?.lateSigningExceptionApproved),
+          expeditedPaymentApproved: Boolean(b.expeditedPaymentApproved),
           paymentStatus: totalPaid >= agreedTotal && agreedTotal > 0 ? 'FULLY_PAID' : totalPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID',
           agreedTotal,
           totalPaid,
@@ -477,7 +638,7 @@ class AdminController {
       const [payments, bookings, refunds, adjustments, partnerAssignments] = await Promise.all([
         prisma.payment.findMany({
           include: {
-            booking: { select: { id: true, reference: true, title: true, eventType: true } },
+            booking: { select: { id: true, reference: true, title: true, eventType: true, branchId: true } },
             verification: { select: { verifiedAt: true, verifiedBy: { select: { fullName: true } } } }
           },
           orderBy: { createdAt: 'desc' }
@@ -485,15 +646,26 @@ class AdminController {
         prisma.booking.findMany({
           where: { status: { in: ['CONFIRMED', 'PREPARATION', 'IN_PROGRESS', 'COMPLETED'] } },
           include: {
-            quotations: { where: { status: 'ACCEPTED' }, take: 1 },
-            customer: { select: { fullName: true } }
+            branch: { select: { id: true, name: true } },
+            contracts: {
+              where: { status: 'SIGNED' },
+              orderBy: { version: 'desc' },
+              take: 1
+            },
+            customer: { select: { fullName: true } },
+            payments: { where: { status: 'VERIFIED' } },
+            refunds: { where: { status: 'PROCESSED' } }
           }
         }),
         prisma.refund ? prisma.refund.findMany({
-          include: { booking: { select: { reference: true, title: true } } }
+          where: { status: 'PROCESSED' },
+          include: {
+            booking: { select: { reference: true, title: true } },
+            originalPayment: { select: { status: true, environment: true } }
+          }
         }) : Promise.resolve([]),
         prisma.financialAdjustment ? prisma.financialAdjustment.findMany({
-          include: { booking: { select: { reference: true, title: true } } }
+          select: { bookingId: true, amount: true, adjustmentType: true }
         }) : Promise.resolve([]),
         prisma.partnerAssignment.findMany({
           include: {
@@ -507,40 +679,104 @@ class AdminController {
       let totalCustomerPayments = 0;
       const revenueByEventType = {};
       const verifiedPaymentsList = [];
+      const depositProgressByBranch = new Map();
+      const includeSandbox = config.nodeEnv !== 'production' && config.nodeEnv !== 'test';
+      const testPayments = payments.filter((payment) => payment.environment === 'TEST');
+      const verifiedPayments = payments.filter(
+        (payment) => payment.status === 'VERIFIED' && (includeSandbox || payment.environment !== 'TEST')
+      );
+      const verifiedPaidByBooking = new Map();
 
-      payments.forEach((p) => {
+      verifiedPayments.forEach((p) => {
         const amt = parseFloat(p.amount) || 0;
+        totalVerifiedRevenue += amt;
+        totalCustomerPayments += amt;
+        verifiedPaidByBooking.set(
+          p.bookingId,
+          (verifiedPaidByBooking.get(p.bookingId) || 0) + amt
+        );
 
-        if (p.status === 'VERIFIED') {
-          totalVerifiedRevenue += amt;
-          totalCustomerPayments += amt;
+        const evType = p.booking?.eventType || 'Other';
+        revenueByEventType[evType] = (revenueByEventType[evType] || 0) + amt;
 
-          const evType = p.booking?.eventType || 'Other';
-          revenueByEventType[evType] = (revenueByEventType[evType] || 0) + amt;
-
-          verifiedPaymentsList.push({
-            id: p.id,
-            reference: p.externalReference || 'NO-REF',
-            amount: amt,
-            method: p.paymentMethod,
-            verifiedAt: p.verification?.verifiedAt || p.createdAt,
-            verifiedBy: p.verification?.verifiedBy?.fullName || 'Finance Officer',
-            bookingRef: p.booking?.reference,
-            bookingTitle: p.booking?.title
-          });
-        }
+        verifiedPaymentsList.push({
+          id: p.id,
+          reference: p.externalReference || 'NO-REF',
+          amount: amt,
+          method: p.paymentMethod,
+          verifiedAt: p.verification?.verifiedAt || p.createdAt,
+          verifiedBy: p.verification?.verifiedBy?.fullName || 'Unknown reviewer',
+          bookingRef: p.booking?.reference,
+          bookingTitle: p.booking?.title
+        });
       });
 
-      // Outstanding balances calculation
+      const processedRefundsByBooking = new Map();
+      let totalVerifiedRefunds = 0;
+      refunds.forEach((refund) => {
+        const originalPayment = refund.originalPayment;
+        if (
+          originalPayment?.status !== 'VERIFIED'
+        ) {
+          return;
+        }
+
+        const amount = parseFloat(refund.amount) || 0;
+        totalVerifiedRefunds += amount;
+        processedRefundsByBooking.set(
+          refund.bookingId,
+          (processedRefundsByBooking.get(refund.bookingId) || 0) + amount
+        );
+      });
+
+      const adjustmentsByBooking = new Map();
+      let totalAdjustments = 0;
+      adjustments.forEach((adjustment) => {
+        const amount = parseFloat(adjustment.amount) || 0;
+        totalAdjustments += amount;
+        const current = adjustmentsByBooking.get(adjustment.bookingId) || { debit: 0, credit: 0 };
+        if (adjustment.adjustmentType === 'DEBIT') current.debit += amount;
+        if (adjustment.adjustmentType === 'CREDIT') current.credit += amount;
+        adjustmentsByBooking.set(adjustment.bookingId, current);
+      });
+
       let totalOutstandingBalances = 0;
       const outstandingBalancesList = [];
 
       bookings.forEach((b) => {
-        const contractTotal = b.quotations[0] ? parseFloat(b.quotations[0].totalAmount) : parseFloat(b.budgetEstimate) || 0;
-        const verifiedPaid = payments
-          .filter((p) => p.bookingId === b.id && p.status === 'VERIFIED')
-          .reduce((acc, curr) => acc + (parseFloat(curr.amount) || 0), 0);
-        const balance = contractTotal - verifiedPaid;
+        const contract = b.contracts?.[0];
+        if (!contract) return;
+
+        const deposit = calculateInstallmentAmounts({
+          contract,
+          payments: b.payments || [],
+          refunds: b.refunds || [],
+          includeTestPayments: shouldIncludeSandboxPayments(b)
+        });
+        const branchKey = b.branch?.id || b.branchId || 'unassigned';
+        const branchProgress = depositProgressByBranch.get(branchKey) || {
+          branchId: b.branch?.id || b.branchId || null,
+          branchName: b.branch?.name || 'Unassigned',
+          bookingCount: 0,
+          required: 0,
+          paid: 0,
+          remaining: 0
+        };
+        branchProgress.bookingCount += 1;
+        branchProgress.required += deposit.depositRequired;
+        branchProgress.paid += deposit.depositPaid;
+        branchProgress.remaining += deposit.depositRemaining;
+        depositProgressByBranch.set(branchKey, branchProgress);
+
+        const baseContractTotal = parseFloat(contract.totalAmount) || 0;
+        const adjustment = adjustmentsByBooking.get(b.id) || { debit: 0, credit: 0 };
+        const contractTotal = Math.max(0, baseContractTotal + adjustment.debit - adjustment.credit);
+        const grossVerifiedPaid = verifiedPaidByBooking.get(b.id) || 0;
+        const netVerifiedPaid = Math.max(
+          0,
+          grossVerifiedPaid - (processedRefundsByBooking.get(b.id) || 0)
+        );
+        const balance = Math.max(0, contractTotal - netVerifiedPaid);
 
         if (balance > 0) {
           totalOutstandingBalances += balance;
@@ -548,38 +784,30 @@ class AdminController {
             bookingId: b.id,
             bookingRef: b.reference,
             bookingTitle: b.title,
-            customerName: b.customer?.fullName || 'Client',
+            customerName: b.customer?.fullName || 'Customer record unavailable',
             contractTotal,
-            verifiedPaid,
+            verifiedPaid: netVerifiedPaid,
             balanceDue: balance
           });
         }
       });
 
-      // Verified refunds
-      let totalVerifiedRefunds = 0;
-      refunds.forEach((r) => {
-        if (r.status === 'PROCESSED') {
-          totalVerifiedRefunds += parseFloat(r.amount) || 0;
-        }
-      });
+      const testModeVerifiedAmount = testPayments
+        .filter((payment) => payment.status === 'VERIFIED')
+        .reduce((sum, payment) => sum + (parseFloat(payment.amount) || 0), 0);
+      const testModePendingAmount = testPayments
+        .filter((payment) => ['SUBMITTED', 'UNDER_REVIEW'].includes(payment.status))
+        .reduce((sum, payment) => sum + (parseFloat(payment.amount) || 0), 0);
 
-      // Approved Adjustments
-      let totalAdjustments = 0;
-      adjustments.forEach((adj) => {
-        if (adj.status === 'PROCESSED' || adj.status === 'APPROVED') {
-          totalAdjustments += parseFloat(adj.amount) || 0;
-        }
-      });
-
-      // Partner Agreed Costs (Explicit note that these are NOT paid through Eventora)
+      const manualBankTransferEnabled = Boolean(config.payments?.manualBankTransferEnabled);
+      // Partner Agreed Costs (Explicit note that these are NOT paid through AZRA)
       let totalPartnerAgreedCosts = 0;
       const partnerAgreedList = partnerAssignments.map((pa) => {
         const cost = parseFloat(pa.agreedCost) || 0;
         totalPartnerAgreedCosts += cost;
         return {
           id: pa.id,
-          partnerName: pa.partner?.businessName || 'Vendor Partner',
+          partnerName: pa.partner?.businessName || 'Partner record unavailable',
           bookingRef: pa.booking?.reference,
           agreedCost: cost,
           status: pa.status
@@ -593,13 +821,23 @@ class AdminController {
           totalOutstandingBalances,
           totalVerifiedRefunds,
           totalAdjustments,
+          testModePaymentsCount: testPayments.length,
+          testModeVerifiedAmount,
+          testModePendingAmount,
           totalPartnerAgreedCosts,
+          paymentConfiguration: {
+            chapaMode: config.chapa.mode,
+            chapaSecretConfigured: Boolean(config.chapa.secretKey),
+            manualBankTransferEnabled,
+            enabledChapaMethods: 'Unverified: merchant methods are not available through the configured V1 checkout.'
+          },
           currency: 'ETB',
           disclaimer: 'Executive Administration provides financial oversight. Actual payment verification is processed by the Finance Officer.'
         },
         revenueByEventType,
         verifiedPaymentsList: verifiedPaymentsList.slice(0, 15),
         outstandingBalancesList: outstandingBalancesList.slice(0, 15),
+        depositProgressByBranch: Array.from(depositProgressByBranch.values()),
         partnerAgreedList: partnerAgreedList.slice(0, 15)
       });
     } catch (err) {
@@ -646,6 +884,13 @@ class AdminController {
             phone: true,
             role: true,
             status: true,
+            branchId: true,
+            branch: { select: { id: true, name: true, isActive: true } },
+            isAuthorizedSignatory: true,
+            signatoryTitle: true,
+            recoveryEmail: true,
+            recoveryEmailVerifiedAt: true,
+            pendingRecoveryEmail: true,
             createdAt: true,
             updatedAt: true,
             profile: true,
@@ -681,6 +926,13 @@ class AdminController {
             ? 'Operations Staff'
             : 'Registered Customer',
         status: u.status,
+        branchId: u.branchId,
+        branchName: u.branch?.name || null,
+        isAuthorizedSignatory: Boolean(u.isAuthorizedSignatory),
+        signatoryTitle: u.signatoryTitle || null,
+        recoveryEmail: u.recoveryEmail,
+        recoveryEmailVerifiedAt: u.recoveryEmailVerifiedAt,
+        pendingRecoveryEmail: u.pendingRecoveryEmail,
         registrationDate: u.createdAt,
         assignedTasksCount: u._count?.assignedTasks || 0,
         coordinatedEventsCount: u._count?.coordinatedBookings || 0,
@@ -707,16 +959,380 @@ class AdminController {
   }
 
   /**
+   * POST /api/admin/employees/:id/recovery-email
+   * Request verification of an employee's new recovery address.
+   */
+  static async requestEmployeeRecoveryEmail(req, res, next) {
+    try {
+      const result = await employeeAccountRecoveryService.requestRecoveryEmailChange({
+        employeeId: req.params.id,
+        actor: { ...req.user, ipAddress: req.ip },
+        recoveryEmail: req.body?.recoveryEmail,
+        identityVerified: req.body?.identityVerified,
+        identityVerificationNote: req.body?.identityVerificationNote
+      });
+
+      return sendSuccess(
+        res,
+        200,
+        'A verification link was sent to the new recovery address. It will not be used until verified.',
+        result
+      );
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * POST /api/admin/employees/:id/reassign-work
+   * Reassign active work while preserving ownership and audit history.
+   */
+  static async reassignEmployeeWork(req, res, next) {
+    try {
+      const sourceId = req.params.id;
+      const { targetEmployeeId, reason } = req.body;
+      const trimmedReason = String(reason || '').trim();
+
+      if (!targetEmployeeId || trimmedReason.length < 10 || trimmedReason.length > 500) {
+        throw new AppError('Choose a replacement employee and provide a reason (10–500 characters).', 400, null, 'REASSIGNMENT_DETAILS_REQUIRED');
+      }
+
+      if (sourceId === targetEmployeeId) {
+        throw new AppError('Choose a different employee to receive the work.', 400, null, 'INVALID_REASSIGNMENT_TARGET');
+      }
+
+      const [source, target] = await Promise.all([
+        prisma.user.findUnique({
+          where: { id: sourceId },
+          select: { id: true, fullName: true, role: true, status: true }
+        }),
+        prisma.user.findUnique({
+          where: { id: targetEmployeeId },
+          select: { id: true, fullName: true, role: true, status: true }
+        })
+      ]);
+
+      if (!source || ![ROLES.COORDINATOR, ROLES.STAFF].includes(source.role)) {
+        throw new AppError('Only coordinator or operations-staff work can be reassigned here.', 400, null, 'EMPLOYEE_WORK_NOT_SUPPORTED');
+      }
+      if (!target || target.status !== 'ACTIVE' || target.role !== source.role) {
+        throw new AppError(`Choose an active ${source.role === ROLES.COORDINATOR ? 'Coordinator' : 'Operations Staff'} account.`, 400, null, 'INVALID_REASSIGNMENT_TARGET');
+      }
+
+      const activeBookingStatuses = [
+        'REQUESTED',
+        'UNDER_REVIEW',
+        'NEEDS_INFORMATION',
+        'SERVICE_CHECK',
+        'PARTNER_CONFIRMATION_PENDING',
+        'QUOTATION_IN_PROGRESS',
+        'QUOTATION_SENT',
+        'CHANGES_REQUESTED',
+        'QUOTATION_ACCEPTED',
+        'CONTRACT_PENDING',
+        'INITIAL_PAYMENT_PENDING',
+        'CONFIRMED',
+        'PREPARATION',
+        'IN_PROGRESS',
+        'DISPUTED'
+      ];
+
+      const counts = await prisma.$transaction(async (tx) => {
+        const sourceNameIsUnique = (await tx.user.count({
+          where: { fullName: source.fullName, role: { in: STAFF_ROLES } }
+        })) === 1;
+        const legacyFollowUpFilter = sourceNameIsUnique
+          ? [{ assignedToId: null, assignedTo: source.fullName }]
+          : [];
+        const [bookings, consultations, tasks, followUpTasks, unresolvedLegacyFollowUpTasks, staffAssignments] = await Promise.all([
+          source.role === ROLES.COORDINATOR
+            ? tx.booking.findMany({
+                where: { assignedCoordinatorId: source.id, status: { in: activeBookingStatuses } },
+                select: { id: true, reference: true, title: true }
+              })
+            : [],
+          source.role === ROLES.COORDINATOR
+            ? tx.consultationAppointment.findMany({
+                where: {
+                  coordinatorId: source.id,
+                  status: { notIn: ['COMPLETED', 'CANCELLED', 'NO_SHOW'] }
+                },
+                include: {
+                  booking: { select: { reference: true, title: true } }
+                }
+              })
+            : [],
+          tx.staffTask.findMany({
+            where: {
+              assignedStaffId: source.id,
+              status: { in: ['PENDING', 'IN_PROGRESS', 'BLOCKED'] }
+            },
+            include: { booking: { select: { reference: true } } }
+          }),
+          tx.followUpTask.findMany({
+            where: {
+              isCompleted: false,
+              OR: [{ assignedToId: source.id }, ...legacyFollowUpFilter]
+            },
+            include: {
+              consultation: {
+                include: { booking: { select: { reference: true, title: true } } }
+              }
+            }
+          }),
+          sourceNameIsUnique
+            ? 0
+            : tx.followUpTask.count({
+                where: {
+                  assignedToId: null,
+                  assignedTo: source.fullName,
+                  isCompleted: false
+                }
+              }),
+          tx.staffAssignment.findMany({
+            where: {
+              staffId: source.id,
+              status: { in: ['ACTIVE', 'ASSIGNED'] },
+              booking: { status: { notIn: ['COMPLETED', 'CANCELLED', 'EXPIRED'] } }
+            },
+            include: { booking: { select: { reference: true, title: true } } }
+          })
+        ]);
+
+        for (const booking of bookings) {
+          const updated = await tx.booking.updateMany({
+            where: { id: booking.id, assignedCoordinatorId: source.id, status: { in: activeBookingStatuses } },
+            data: { assignedCoordinatorId: target.id }
+          });
+          if (updated.count !== 1) {
+            throw new AppError('A booking changed while work was being reassigned. Refresh and try again.', 409, null, 'WORK_ASSIGNMENT_CHANGED');
+          }
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: 'COORDINATOR_REASSIGNED',
+              entity: 'BOOKING_ASSIGNMENT',
+              entityId: booking.id,
+              priorState: { assignedCoordinatorId: source.id, coordinatorName: source.fullName },
+              newState: { assignedCoordinatorId: target.id, coordinatorName: target.fullName },
+              reason: trimmedReason,
+              ipAddress: req.ip
+            }
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: target.id,
+              title: 'Booking Request Reassigned to You',
+              message: `Booking "${booking.title}" (${booking.reference}) was reassigned to you. Reason: ${trimmedReason}`,
+              type: 'BOOKING',
+              link: `/company/bookings?reference=${encodeURIComponent(booking.reference)}`
+            }
+          });
+        }
+
+        for (const consultation of consultations) {
+          const updated = await tx.consultationAppointment.updateMany({
+            where: {
+              id: consultation.id,
+              coordinatorId: source.id,
+              status: { notIn: ['COMPLETED', 'CANCELLED', 'NO_SHOW'] }
+            },
+            data: { coordinatorId: target.id }
+          });
+          if (updated.count !== 1) {
+            throw new AppError('A consultation changed while work was being reassigned. Refresh and try again.', 409, null, 'WORK_ASSIGNMENT_CHANGED');
+          }
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: 'CONSULTATION_COORDINATOR_REASSIGNED',
+              entity: 'CONSULTATION_ASSIGNMENT',
+              entityId: consultation.id,
+              priorState: { coordinatorId: source.id, coordinatorName: source.fullName },
+              newState: { coordinatorId: target.id, coordinatorName: target.fullName },
+              reason: trimmedReason,
+              ipAddress: req.ip
+            }
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: target.id,
+              title: 'Consultation Reassigned to You',
+              message: `The consultation for "${consultation.booking.title}" (${consultation.booking.reference}) was reassigned to you. Reason: ${trimmedReason}`,
+              type: 'CONSULTATION',
+              link: '/company/consultations'
+            }
+          });
+        }
+
+        for (const task of tasks) {
+          const updated = await tx.staffTask.updateMany({
+            where: {
+              id: task.id,
+              assignedStaffId: source.id,
+              status: { in: ['PENDING', 'IN_PROGRESS', 'BLOCKED'] }
+            },
+            data: { assignedStaffId: target.id }
+          });
+          if (updated.count !== 1) {
+            throw new AppError('A task changed while work was being reassigned. Refresh and try again.', 409, null, 'WORK_ASSIGNMENT_CHANGED');
+          }
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: 'STAFF_TASK_REASSIGNED',
+              entity: 'STAFF_TASK_ASSIGNMENT',
+              entityId: task.id,
+              priorState: { assignedStaffId: source.id, employeeName: source.fullName },
+              newState: { assignedStaffId: target.id, employeeName: target.fullName },
+              reason: trimmedReason,
+              ipAddress: req.ip
+            }
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: target.id,
+              title: 'Task Reassigned to You',
+              message: `Task "${task.title}" for event ${task.booking.reference} was reassigned to you. Reason: ${trimmedReason}`,
+              type: 'TASK',
+              link: '/company/tasks'
+            }
+          });
+        }
+
+        for (const task of followUpTasks) {
+          const updated = await tx.followUpTask.updateMany({
+            where: {
+              id: task.id,
+              isCompleted: false,
+              OR: task.assignedToId === source.id
+                ? [{ assignedToId: source.id }]
+                : [{ assignedToId: null, assignedTo: source.fullName }]
+            },
+            data: { assignedToId: target.id, assignedTo: target.fullName }
+          });
+          if (updated.count !== 1) {
+            throw new AppError('A consultation follow-up task changed while work was being reassigned. Refresh and try again.', 409, null, 'WORK_ASSIGNMENT_CHANGED');
+          }
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: 'CONSULTATION_FOLLOW_UP_TASK_REASSIGNED',
+              entity: 'CONSULTATION_FOLLOW_UP_TASK_ASSIGNMENT',
+              entityId: task.id,
+              priorState: { assignedToId: task.assignedToId, employeeName: task.assignedTo || source.fullName },
+              newState: { assignedToId: target.id, employeeName: target.fullName },
+              reason: trimmedReason,
+              ipAddress: req.ip
+            }
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: target.id,
+              title: 'Consultation follow-up task reassigned to you',
+              message: `Task "${task.title}" for event ${task.consultation.booking.reference} was reassigned to you. Reason: ${trimmedReason}`,
+              type: 'TASK',
+              link: '/company/consultations'
+            }
+          });
+        }
+
+        for (const assignment of staffAssignments) {
+          const updated = await tx.staffAssignment.updateMany({
+            where: {
+              id: assignment.id,
+              staffId: source.id,
+              status: { in: ['ACTIVE', 'ASSIGNED'] }
+            },
+            data: { staffId: target.id }
+          });
+          if (updated.count !== 1) {
+            throw new AppError('An event staff assignment changed while work was being reassigned. Refresh and try again.', 409, null, 'WORK_ASSIGNMENT_CHANGED');
+          }
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: 'EVENT_STAFF_REASSIGNED',
+              entity: 'EVENT_STAFF_ASSIGNMENT',
+              entityId: assignment.id,
+              priorState: { staffId: source.id, employeeName: source.fullName, role: assignment.role },
+              newState: { staffId: target.id, employeeName: target.fullName, role: assignment.role },
+              reason: trimmedReason,
+              ipAddress: req.ip
+            }
+          });
+          await tx.notification.create({
+            data: {
+              recipientId: target.id,
+              title: 'Event assignment transferred to you',
+              message: `Your event assignment for "${assignment.booking.title}" (${assignment.booking.reference}) was transferred to you. Reason: ${trimmedReason}`,
+              type: 'TASK',
+              link: '/company/tasks'
+            }
+          });
+        }
+
+        await tx.auditLog.create({
+          data: {
+            actorId: req.user.id,
+            action: 'EMPLOYEE_WORK_REASSIGNED',
+            entity: 'EMPLOYEE_WORK_ASSIGNMENT',
+            entityId: source.id,
+            priorState: { employeeId: source.id, employeeName: source.fullName },
+            newState: {
+              employeeId: target.id,
+              employeeName: target.fullName,
+              bookingCount: bookings.length,
+              consultationCount: consultations.length,
+              taskCount: tasks.length + followUpTasks.length,
+              staffTaskCount: tasks.length,
+              consultationFollowUpTaskCount: followUpTasks.length,
+              staffAssignmentCount: staffAssignments.length,
+              unresolvedLegacyFollowUpTaskCount: unresolvedLegacyFollowUpTasks
+            },
+            reason: trimmedReason,
+            ipAddress: req.ip
+          }
+        });
+
+        return {
+          bookings: bookings.length,
+          consultations: consultations.length,
+          tasks: tasks.length + followUpTasks.length,
+          followUpTasks: followUpTasks.length,
+          staffAssignments: staffAssignments.length,
+          unresolvedLegacyFollowUpTasks
+        };
+      });
+
+      return sendSuccess(
+        res,
+        200,
+        counts.unresolvedLegacyFollowUpTasks
+          ? `Pending work was reassigned. ${counts.unresolvedLegacyFollowUpTasks} legacy follow-up task(s) remain unchanged because the employee name is ambiguous; resolve them manually.`
+          : 'Pending work reassigned. Completed records and original activity history were preserved.',
+        {
+          sourceEmployeeId: source.id,
+          targetEmployeeId: target.id,
+          counts
+        }
+      );
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
    * 6. POST /api/admin/employees
    * Create employee account (Executive Administration only)
    */
   static async createEmployee(req, res, next) {
     try {
-      const { fullName, email, phone, role, password } = req.body;
+      const { fullName, email, phone, role } = req.body;
       const creator = req.user;
 
-      if (!fullName || !email || !role || !password) {
-        throw new AppError('Full name, email, role, and password are required', 400);
+      if (!fullName || !email || !role) {
+        throw new AppError('Full name, email, and role are required', 400);
       }
 
       const validRoles = [ROLES.COORDINATOR, ROLES.FINANCE, ROLES.STAFF, ROLES.ADMIN_DIRECTOR];
@@ -725,18 +1341,19 @@ class AdminController {
       }
 
       // Check unique email
-      const existing = await prisma.user.findUnique({ where: { email } });
+      const normalizedEmail = email.toLowerCase().trim();
+      const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
       if (existing) {
         throw new AppError('An account with this email address already exists', 400);
       }
 
-      const hashedPassword = await bcrypt.hash(password, 10);
+      const hashedPassword = await bcrypt.hash(crypto.randomBytes(48).toString('hex'), 10);
 
       const newUser = await prisma.user.create({
         data: {
-          fullName,
-          email,
-          phone: phone || null,
+          fullName: fullName.trim(),
+          email: normalizedEmail,
+          phone: phone?.trim() || 'N/A',
           role,
           password: hashedPassword,
           status: 'ACTIVE',
@@ -767,12 +1384,21 @@ class AdminController {
           action: 'EMPLOYEE_ACCOUNT_CREATED',
           entity: 'USER',
           entityId: newUser.id,
-          newState: { id: newUser.id, fullName, email, role },
+          newState: { id: newUser.id, fullName: newUser.fullName, email: newUser.email, role },
           reason: `Employee account created by Executive Administration (${creator.fullName})`
         }
       });
 
-      return sendSuccess(res, 201, 'Employee account created successfully', newUser);
+      const passwordSetup = await employeeAccountRecoveryService.requestPasswordReset(newUser.email);
+      const passwordSetupEmailSent = passwordSetup.deliveryStatus === 'sent';
+      return sendSuccess(
+        res,
+        201,
+        passwordSetupEmailSent
+          ? 'Employee account created. A single-use password setup link was sent to the registered email.'
+          : 'Employee account created, but the password setup email could not be delivered. The employee can request a new link after email delivery is restored.',
+        { employee: newUser, passwordSetupEmailSent }
+      );
     } catch (err) {
       logger.error('Error creating employee:', err);
       next(err);
@@ -786,7 +1412,7 @@ class AdminController {
   static async updateEmployee(req, res, next) {
     try {
       const { id } = req.params;
-      const { fullName, phone, role, status } = req.body;
+      const { fullName, phone, role, status, branchId, branchAssignmentReason } = req.body;
       const modifier = req.user;
 
       const targetUser = await prisma.user.findUnique({ where: { id } });
@@ -850,34 +1476,70 @@ class AdminController {
       if (role) updateData.role = role;
       if (status) updateData.status = status;
 
-      const updatedUser = await prisma.user.update({
-        where: { id },
-        data: updateData,
-        select: {
+      const assignedRoles = [ROLES.COORDINATOR, ROLES.FINANCE, ROLES.STAFF];
+      const nextRole = role || targetUser.role;
+      const shouldAssignBranch = Boolean(branchId) && branchId !== targetUser.branchId;
+      if (shouldAssignBranch && !assignedRoles.includes(nextRole)) {
+        throw new AppError('Only Coordinators, Finance Officers, and Operations Staff can be assigned to branches.', 400);
+      }
+
+      const saveAccount = async (tx) => {
+        const employeeSelect = {
           id: true,
           fullName: true,
           email: true,
           phone: true,
           role: true,
           status: true,
+          branchId: true,
+          branch: { select: { id: true, name: true, isActive: true } },
           updatedAt: true
+        };
+        let updatedUser = Object.keys(updateData).length
+          ? await tx.user.update({ where: { id }, data: updateData, select: employeeSelect })
+          : await tx.user.findUnique({ where: { id }, select: employeeSelect });
+        const branchChange = shouldAssignBranch
+          ? await employeeBranchAssignmentService.updateEmployeeBranch(tx, {
+              userId: id,
+              branchId,
+              actor: modifier,
+              reason: branchAssignmentReason
+            })
+          : null;
+        if (branchChange) {
+          updatedUser = await tx.user.findUnique({ where: { id }, select: employeeSelect });
         }
-      });
 
-      // Audit log
-      await prisma.auditLog.create({
-        data: {
-          actorId: modifier.id,
-          action: 'EMPLOYEE_ACCOUNT_UPDATED',
-          entity: 'USER',
-          entityId: id,
-          priorState: { role: targetUser.role, status: targetUser.status },
-          newState: updateData,
-          reason: `Account record updated by Executive Administration (${modifier.fullName})`
-        }
-      });
+        await tx.auditLog.create({
+          data: {
+            actorId: modifier.id,
+            action: 'EMPLOYEE_ACCOUNT_UPDATED',
+            entity: 'USER',
+            entityId: id,
+            priorState: { role: targetUser.role, status: targetUser.status, branchId: targetUser.branchId },
+            newState: {
+              ...updateData,
+              ...(branchChange ? { branchId } : {})
+            },
+            reason: `Account record updated by Executive Administration (${modifier.fullName})`
+          }
+        });
+        return { updatedUser, branchChange };
+      };
 
-      return sendSuccess(res, 200, 'Account updated successfully', updatedUser);
+      const result = shouldAssignBranch
+        ? await prisma.$transaction(saveAccount)
+        : await saveAccount(prisma);
+      const emailSent = result.branchChange
+        ? await employeeBranchAssignmentService.sendBranchAssignmentEmail(result.branchChange)
+        : null;
+
+      return sendSuccess(res, 200, 'Account updated successfully', {
+        ...result.updatedUser,
+        branchAssignment: result.branchChange
+          ? { changed: true, notificationSent: true, emailSent }
+          : null
+      });
     } catch (err) {
       logger.error('Error updating account:', err);
       next(err);
@@ -912,9 +1574,9 @@ class AdminController {
         return {
           id: p.id,
           businessName: p.businessName,
-          contactName: p.contactName,
-          email: p.contactEmail,
-          phone: p.contactPhone,
+          contactName: p.contactPerson,
+          email: p.email,
+          phone: p.phone,
           serviceCategories: p.serviceCategories,
           totalAgreedCost,
           assignmentsCount: p.assignments?.length || 0,
@@ -955,13 +1617,13 @@ class AdminController {
             assignedCoordinator: true,
             quotations: { where: { status: 'ACCEPTED' }, take: 1 },
             milestones: true,
-            payments: { where: { status: 'VERIFIED' } },
+            payments: { where: { status: 'VERIFIED', environment: { not: 'TEST' } } },
             reviews: true
           },
           orderBy: { preferredDate: 'asc' }
         }),
         prisma.payment.findMany({
-          where: { status: 'VERIFIED' },
+          where: { status: 'VERIFIED', environment: { not: 'TEST' } },
           include: {
             booking: { include: { customer: true } },
             verification: { include: { verifiedBy: true } }
@@ -1019,7 +1681,7 @@ class AdminController {
         UNDER_REVIEW: { label: 'Under Review', color: 'sky' },
         NEEDS_INFORMATION: { label: 'Needs Info', color: 'amber' },
         CONSULTATION_SCHEDULED: { label: 'Consultation', color: 'cyan' },
-        QUOTATION_SENT: { label: 'Quotation Sent', color: 'indigo' },
+        QUOTATION_SENT: { label: 'Proposal Sent', color: 'indigo' },
         CONTRACT_PENDING: { label: 'Contract Pending', color: 'purple' },
         CONFIRMED: { label: 'Confirmed', color: 'emerald' },
         PREPARATION: { label: 'Preparation', color: 'teal' },
@@ -1112,14 +1774,14 @@ class AdminController {
           const funnel = [
             { stage: 'Inquiries Received', count: total, pct: 100 },
             { stage: 'Under Review & Consultations', count: inReview + quotationStage + confirmed, pct: total > 0 ? Math.round(((inReview + quotationStage + confirmed) / total) * 100) : 0 },
-            { stage: 'Quotation & Contract Proposals', count: quotationStage + confirmed, pct: total > 0 ? Math.round(((quotationStage + confirmed) / total) * 100) : 0 },
+            { stage: 'Service Proposal & Contract', count: quotationStage + confirmed, pct: total > 0 ? Math.round(((quotationStage + confirmed) / total) * 100) : 0 },
             { stage: 'Confirmed Bookings', count: confirmed, pct: total > 0 ? Math.round((confirmed / total) * 100) : 0 }
           ];
 
           reportData = {
             ...reportData,
             title: '2. Booking Performance & Conversion Funnel',
-            description: 'Inquiry acquisition, stage progression, quotation acceptance, and pipeline drop-off rates.',
+            description: 'Inquiry acquisition, stage progression, proposal acceptance, and pipeline drop-off rates.',
             metrics: {
               totalInquiries: { value: total, label: 'Total Inquiries', subtext: 'Client submissions' },
               confirmedBookings: { value: confirmed, label: 'Confirmed Bookings', subtext: 'Signed & verified' },
@@ -1687,6 +2349,34 @@ class AdminController {
     }
   }
 
+  static formatSettingsPayload(settings) {
+    if (!settings) return settings;
+    const rawTax =
+      settings.businessHours && typeof settings.businessHours === 'object'
+        ? settings.businessHours.taxRegistration || {}
+        : {};
+    const companyName =
+      settings.companyName && !/eventora|azera/i.test(settings.companyName)
+        ? settings.companyName
+        : 'AZRA Events & Celebrations';
+    const contactEmail =
+      settings.contactEmail && !/eventora|azera\.com/i.test(settings.contactEmail)
+        ? settings.contactEmail
+        : '';
+    return {
+      ...settings,
+      companyName,
+      contactEmail,
+      taxRegistration: {
+        isTaxRegistered: Boolean(rawTax.isTaxRegistered),
+        legalName: rawTax.legalName || '',
+        tinNumber: rawTax.tinNumber || '',
+        vatNumber: rawTax.vatNumber || '',
+        registrationNumber: rawTax.registrationNumber || ''
+      }
+    };
+  }
+
   /**
    * 11. GET /api/admin/settings & PATCH /api/admin/settings
    */
@@ -1696,18 +2386,18 @@ class AdminController {
       if (!settings) {
         settings = await prisma.companySettings.create({
           data: {
-            companyName: 'Eventora Event Management',
+            companyName: 'AZRA Events & Celebrations',
             defaultCurrency: 'ETB',
             initialPaymentPercent: 50.0,
             finalPaymentPercent: 50.0,
             standardLeadTimeDays: 14,
-            contactEmail: 'contact@eventora.et',
-            contactPhone: '+251 911 234 567',
-            officeAddress: 'Bole Medhanialem, Addis Ababa, Ethiopia'
+            contactEmail: '',
+            contactPhone: '',
+            officeAddress: ''
           }
         });
       }
-      return sendSuccess(res, 200, 'Company settings retrieved', settings);
+      return sendSuccess(res, 200, 'Company settings retrieved', AdminController.formatSettingsPayload(settings));
     } catch (err) {
       logger.error('Error fetching settings:', err);
       next(err);
@@ -1716,18 +2406,76 @@ class AdminController {
 
   static async updateSettings(req, res, next) {
     try {
-      const data = req.body;
+      const body = req.body || {};
       const user = req.user;
 
       let settings = await prisma.companySettings.findFirst();
+      const existingBusinessHours =
+        settings?.businessHours && typeof settings.businessHours === 'object'
+          ? settings.businessHours
+          : {};
+
+      const incomingTax = body.taxRegistration || (
+        body.isTaxRegistered !== undefined ||
+        body.legalName !== undefined ||
+        body.tinNumber !== undefined ||
+        body.vatNumber !== undefined ||
+        body.registrationNumber !== undefined
+          ? {
+              isTaxRegistered: body.isTaxRegistered,
+              legalName: body.legalName,
+              tinNumber: body.tinNumber,
+              vatNumber: body.vatNumber,
+              registrationNumber: body.registrationNumber
+            }
+          : null
+      );
+
+      const mergedBusinessHours = incomingTax
+        ? {
+            ...(body.businessHours && typeof body.businessHours === 'object' ? body.businessHours : existingBusinessHours),
+            taxRegistration: {
+              ...(existingBusinessHours.taxRegistration || {}),
+              isTaxRegistered: Boolean(incomingTax.isTaxRegistered),
+              legalName: String(incomingTax.legalName || '').trim(),
+              tinNumber: String(incomingTax.tinNumber || '').trim(),
+              vatNumber: String(incomingTax.vatNumber || '').trim(),
+              registrationNumber: String(incomingTax.registrationNumber || '').trim()
+            }
+          }
+        : body.businessHours;
+
+      const allowedData = {};
+      if (body.companyName !== undefined) allowedData.companyName = body.companyName;
+      if (body.defaultCurrency !== undefined) allowedData.defaultCurrency = body.defaultCurrency;
+      if (body.initialPaymentPercent !== undefined) allowedData.initialPaymentPercent = body.initialPaymentPercent;
+      if (body.finalPaymentPercent !== undefined) allowedData.finalPaymentPercent = body.finalPaymentPercent;
+      if (body.standardLeadTimeDays !== undefined) allowedData.standardLeadTimeDays = body.standardLeadTimeDays;
+      if (body.contactEmail !== undefined) allowedData.contactEmail = body.contactEmail;
+      if (body.contactPhone !== undefined) allowedData.contactPhone = body.contactPhone;
+      if (body.officeAddress !== undefined) allowedData.officeAddress = body.officeAddress;
+      if (mergedBusinessHours !== undefined) allowedData.businessHours = mergedBusinessHours;
+
       let updated;
       if (settings) {
         updated = await prisma.companySettings.update({
           where: { id: settings.id },
-          data
+          data: allowedData
         });
       } else {
-        updated = await prisma.companySettings.create({ data });
+        updated = await prisma.companySettings.create({
+          data: {
+            companyName: allowedData.companyName || 'AZRA Events & Celebrations',
+            defaultCurrency: allowedData.defaultCurrency || 'ETB',
+            initialPaymentPercent: allowedData.initialPaymentPercent ?? 50.0,
+            finalPaymentPercent: allowedData.finalPaymentPercent ?? 50.0,
+            standardLeadTimeDays: allowedData.standardLeadTimeDays ?? 14,
+            contactEmail: allowedData.contactEmail ?? '',
+            contactPhone: allowedData.contactPhone ?? '',
+            officeAddress: allowedData.officeAddress ?? '',
+            ...(allowedData.businessHours !== undefined ? { businessHours: allowedData.businessHours } : {})
+          }
+        });
       }
 
       await prisma.auditLog.create({
@@ -1736,12 +2484,17 @@ class AdminController {
           action: 'COMPANY_SETTINGS_UPDATED',
           entity: 'COMPANY_SETTINGS',
           entityId: updated.id,
-          newState: data,
+          newState: allowedData,
           reason: `Company settings updated by Executive Administration (${user.fullName})`
         }
       });
 
-      return sendSuccess(res, 200, 'Company settings updated successfully', updated);
+      return sendSuccess(
+        res,
+        200,
+        'Company settings updated successfully',
+        AdminController.formatSettingsPayload(updated)
+      );
     } catch (err) {
       logger.error('Error updating settings:', err);
       next(err);
