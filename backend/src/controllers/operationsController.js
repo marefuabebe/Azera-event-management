@@ -1,9 +1,49 @@
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../config/prisma');
 const { sendSuccess, AppError } = require('../utils/response');
+const { ROLES } = require('../config/roles');
 const AvailabilityService = require('../services/availabilityService');
 const BookingWorkflowService = require('../services/bookingWorkflowService');
 const emailNotificationService = require('../services/emailNotificationService');
+const logger = require('../utils/logger');
+
+const isEligibleTaskBooking = (booking, now = new Date()) => {
+  if (!booking || !['CONFIRMED', 'PREPARATION', 'IN_PROGRESS'].includes(booking.status)) {
+    return false;
+  }
+  if (['CANCELLED', 'COMPLETED'].includes(booking.status) ||
+      ['CANCELLED', 'COMPLETED'].includes(booking.eventStatus)) {
+    return false;
+  }
+
+  const eventDate = new Date(booking.preferredDate);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const isUpcoming = !Number.isNaN(eventDate.getTime()) && eventDate >= today;
+  const isActive = ['PREPARATION', 'IN_PROGRESS'].includes(booking.status) ||
+    ['PREPARING', 'IN_PROGRESS'].includes(booking.eventStatus);
+
+  return isUpcoming || isActive;
+};
+
+const validateOperationsStaff = async (staffId, actor) => {
+  const staff = await prisma.user.findUnique({
+    where: { id: staffId },
+    select: { id: true, role: true, status: true, branchId: true }
+  });
+
+  if (!staff || staff.role !== ROLES.STAFF || staff.status !== 'ACTIVE') {
+    throw new AppError('Choose an active Operations Staff account.', 400, null, 'INVALID_TASK_ASSIGNEE');
+  }
+  if (actor.role !== ROLES.ADMIN_DIRECTOR && staff.branchId !== actor.branchId) {
+    throw new AppError('Operations Staff must belong to your branch.', 403, null, 'BRANCH_FORBIDDEN');
+  }
+};
+
+const validateTaskAssignee = async (staffId, actor) => {
+  if (actor.role === ROLES.COORDINATOR && actor.id === staffId) return;
+  await validateOperationsStaff(staffId, actor);
+};
 
 class OperationsController {
   /**
@@ -86,6 +126,8 @@ class OperationsController {
       if (!staffId || !role || !startTime || !endTime) {
         throw new AppError('staffId, role, startTime, and endTime are required.', 400);
       }
+
+      await validateOperationsStaff(staffId, req.user);
 
       const check = await AvailabilityService.checkStaffAvailability({
         staffId,
@@ -235,6 +277,23 @@ class OperationsController {
         throw new AppError('title and targetDate are required.', 400);
       }
 
+      const booking = await prisma.booking.findUnique({
+        where: { id: bookingId },
+        select: { id: true, status: true, eventStatus: true, preferredDate: true, branchId: true }
+      });
+      if (!booking) {
+        throw new AppError('Related event not found.', 404);
+      }
+      if (!isEligibleTaskBooking(booking)) {
+        throw new AppError('Milestones can only be created for confirmed upcoming or active events.', 400);
+      }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('This booking belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
+
       const milestone = await prisma.eventMilestone.create({
         data: {
           bookingId,
@@ -290,6 +349,7 @@ class OperationsController {
               id: true,
               reference: true,
               title: true,
+              branchId: true,
               preferredDate: true,
               locationName: true,
               eventType: true,
@@ -330,7 +390,11 @@ class OperationsController {
     try {
       const { bookingId } = req.params;
 
-      const updatedBooking = await BookingWorkflowService.completeEvent(bookingId);
+      const updatedBooking = await BookingWorkflowService.completeEvent(
+        bookingId,
+        req.user.id,
+        req.body?.reason
+      );
 
       return sendSuccess(
         res,
@@ -479,7 +543,14 @@ class OperationsController {
       const { bookingId, status, priority, assignedStaffId } = req.query;
       const where = {};
 
-      if (user.role === 'STAFF') {
+      if (user.role !== ROLES.ADMIN_DIRECTOR) {
+        if (!user.branchId) {
+          throw new AppError('Your account is not assigned to a branch.', 403, null, 'BRANCH_NOT_ASSIGNED');
+        }
+        where.booking = { branchId: user.branchId };
+      }
+
+      if (user.role === ROLES.STAFF) {
         where.assignedStaffId = user.id;
       } else if (assignedStaffId) {
         where.assignedStaffId = assignedStaffId;
@@ -497,13 +568,14 @@ class OperationsController {
               id: true,
               reference: true,
               title: true,
+              branchId: true,
               preferredDate: true,
               locationName: true,
               eventType: true,
               eventStatus: true
             }
           },
-          assignedStaff: { select: { id: true, fullName: true, email: true, phone: true } },
+          assignedStaff: { select: { id: true, fullName: true, email: true, phone: true, role: true } },
           createdBy: { select: { id: true, fullName: true } },
           incidentReports: {
             include: {
@@ -532,31 +604,76 @@ class OperationsController {
         throw new AppError('bookingId and title are required.', 400);
       }
 
-      const task = await prisma.staffTask.create({
-        data: {
-          bookingId,
-          title: title.trim(),
-          description: description ? description.trim() : null,
-          assignedStaffId: assignedStaffId || null,
-          createdById: req.user.id,
-          priority,
-          status: 'PENDING',
-          dueDate: dueDate ? new Date(dueDate) : null
-        },
-        include: {
-          assignedStaff: { select: { id: true, fullName: true, email: true, phone: true } },
-          booking: { select: { id: true, reference: true, title: true, preferredDate: true, locationName: true, assignedCoordinatorId: true } }
+      const booking = await prisma.booking.findUnique({
+        where: { id: bookingId },
+        select: { id: true, status: true, eventStatus: true, preferredDate: true }
+      });
+      if (!booking) {
+        throw new AppError('Related event not found.', 404);
+      }
+      if (!isEligibleTaskBooking(booking)) {
+        throw new AppError('Tasks can only be created for confirmed upcoming or active events.', 400);
+      }
+      if (assignedStaffId) {
+        await validateTaskAssignee(assignedStaffId, req.user);
+      }
+
+      const task = await prisma.$transaction(async (tx) => {
+        const createdTask = await tx.staffTask.create({
+          data: {
+            bookingId,
+            title: title.trim(),
+            description: description ? description.trim() : null,
+            assignedStaffId: assignedStaffId || null,
+            createdById: req.user.id,
+            priority,
+            status: 'PENDING',
+            dueDate: dueDate ? new Date(dueDate) : null
+          },
+          include: {
+            assignedStaff: { select: { id: true, fullName: true, email: true, phone: true } },
+            booking: { select: { id: true, reference: true, title: true, preferredDate: true, locationName: true, assignedCoordinatorId: true } }
+          }
+        });
+
+        if (createdTask.assignedStaff && createdTask.assignedStaff.id !== req.user.id) {
+          await tx.notification.create({
+            data: {
+              recipientId: createdTask.assignedStaff.id,
+              title: 'Task Assigned to You',
+              message: `Task "${createdTask.title}" was assigned to you${createdTask.booking?.reference ? ` for event ${createdTask.booking.reference}` : ''}.`,
+              type: 'TASK',
+              link: '/company/tasks'
+            }
+          });
         }
+
+        return createdTask;
       });
 
       // Dispatch 6-Actor Category 7: Event Task Assigned (Coordinator -> Operations Staff)
-      if (task.assignedStaff) {
-        emailNotificationService.sendEventTaskAssigned({
-          task,
-          assignedStaff: task.assignedStaff,
-          coordinator: req.user,
-          booking: task.booking
-        }).catch(() => {});
+      if (task.assignedStaff && task.assignedStaff.id !== req.user.id) {
+        try {
+          const emailResult = await emailNotificationService.sendEventTaskAssigned(
+            task,
+            task.booking,
+            req.user,
+            task.assignedStaff
+          );
+          if (emailResult?.failed || emailResult?.skipped) {
+            logger.warn('Task created, but assignment email was not delivered.', {
+              taskId: task.id,
+              recipientId: task.assignedStaff.id,
+              reason: emailResult.error || emailResult.reason
+            });
+          }
+        } catch (emailError) {
+          logger.error('Task created, but assignment email dispatch failed.', {
+            taskId: task.id,
+            recipientId: task.assignedStaff.id,
+            error: emailError.message
+          });
+        }
       }
 
       return sendSuccess(res, 201, 'Task created successfully.', { task });
@@ -581,12 +698,18 @@ class OperationsController {
         where: { id },
         include: {
           booking: {
-            select: { id: true, reference: true, title: true, assignedCoordinatorId: true }
+            select: { id: true, reference: true, title: true, branchId: true, assignedCoordinatorId: true }
           }
         }
       });
       if (!existingTask) {
         throw new AppError('Task not found.', 404);
+      }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || existingTask.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this task belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
       }
 
       // Enforce: Staff can only update status on tasks assigned to them
@@ -602,7 +725,7 @@ class OperationsController {
         },
         include: {
           assignedStaff: { select: { id: true, fullName: true } },
-          booking: { select: { id: true, reference: true, title: true, assignedCoordinatorId: true } }
+          booking: { select: { id: true, reference: true, title: true, branchId: true, assignedCoordinatorId: true } }
         }
       });
 
@@ -662,11 +785,17 @@ class OperationsController {
       const existingTask = await prisma.staffTask.findUnique({
         where: { id },
         include: {
-          booking: { select: { id: true, reference: true, title: true, assignedCoordinatorId: true } }
+          booking: { select: { id: true, reference: true, title: true, branchId: true, assignedCoordinatorId: true } }
         }
       });
       if (!existingTask) {
         throw new AppError('Task not found.', 404);
+      }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || existingTask.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this task belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
       }
 
       if (req.user.role === 'STAFF' && existingTask.assignedStaffId !== req.user.id) {
@@ -706,12 +835,29 @@ class OperationsController {
   static async updateTask(req, res, next) {
     try {
       const { id } = req.params;
-      const { title, description, assignedStaffId, priority, dueDate, status } = req.body;
+      const { title, description, assignedStaffId, priority, dueDate, status, reason } = req.body;
 
-      const existingTask = await prisma.staffTask.findUnique({ where: { id } });
+      const existingTask = await prisma.staffTask.findUnique({
+        where: { id },
+        include: {
+          assignedStaff: { select: { id: true, fullName: true } },
+          booking: { select: { branchId: true } }
+        }
+      });
       if (!existingTask) {
         throw new AppError('Task not found.', 404);
       }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || existingTask.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this task belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
+
+      const nextAssigneeId = assignedStaffId === undefined ? existingTask.assignedStaffId : (assignedStaffId || null);
+      const assignmentChanged = nextAssigneeId !== existingTask.assignedStaffId;
+      const isReassignment = Boolean(existingTask.assignedStaffId && assignmentChanged);
+      const reassignmentReason = String(reason || '').trim();
 
       // Enforce: Staff cannot change ownership or reassign tasks
       if (req.user.role === 'STAFF') {
@@ -726,10 +872,42 @@ class OperationsController {
         }
       }
 
+      if (isReassignment) {
+        if (req.user.role !== ROLES.ADMIN_DIRECTOR) {
+          throw new AppError('Only Executive Administration can reassign an already assigned task.', 403, null, 'REASSIGNMENT_UNAUTHORIZED');
+        }
+        if (!nextAssigneeId) {
+          throw new AppError('A task must remain assigned during reassignment.', 400, null, 'TASK_ASSIGNEE_REQUIRED');
+        }
+        if (existingTask.status === 'COMPLETED' || status === 'COMPLETED') {
+          throw new AppError('Completed tasks cannot be reassigned.', 400, null, 'COMPLETED_TASK_IMMUTABLE');
+        }
+        if (reassignmentReason.length < 10 || reassignmentReason.length > 500) {
+          throw new AppError('A reassignment reason is required (10–500 characters).', 400, null, 'REASSIGNMENT_REASON_REQUIRED');
+        }
+      }
+
+      let targetAssignee = null;
+      if (assignmentChanged && nextAssigneeId) {
+        targetAssignee = await prisma.user.findUnique({
+          where: { id: nextAssigneeId },
+          select: { id: true, fullName: true, role: true, status: true }
+        });
+        const isCoordinatorSelf = req.user.role === ROLES.COORDINATOR && targetAssignee?.id === req.user.id;
+        if (!targetAssignee || targetAssignee.status !== 'ACTIVE' ||
+            (targetAssignee.role !== ROLES.STAFF && !isCoordinatorSelf)) {
+          throw new AppError('Choose an active Operations Staff account.', 400, null, 'INVALID_TASK_ASSIGNEE');
+        }
+      }
+
+      if (req.user.role === ROLES.STAFF && Object.keys(req.body).some((key) => key !== 'status')) {
+        throw new AppError('Staff members can only update task status.', 403);
+      }
+
       const updateData = {};
       if (title !== undefined) updateData.title = title.trim();
       if (description !== undefined) updateData.description = description ? description.trim() : null;
-      if (assignedStaffId !== undefined) updateData.assignedStaffId = assignedStaffId || null;
+      if (assignmentChanged) updateData.assignedStaffId = nextAssigneeId;
       if (priority) updateData.priority = priority;
       if (dueDate !== undefined) updateData.dueDate = dueDate ? new Date(dueDate) : null;
       if (status) {
@@ -740,19 +918,56 @@ class OperationsController {
         updateData.completedAt = status === 'COMPLETED' ? new Date() : null;
       }
 
-      const task = await prisma.staffTask.update({
-        where: { id },
-        data: updateData,
-        include: {
-          booking: { select: { id: true, reference: true, title: true, preferredDate: true, locationName: true } },
-          assignedStaff: { select: { id: true, fullName: true, email: true, phone: true } },
-          createdBy: { select: { id: true, fullName: true } },
-          incidentReports: {
-            include: {
-              reportedBy: { select: { id: true, fullName: true } }
+      const task = await prisma.$transaction(async (tx) => {
+        const updatedTask = await tx.staffTask.update({
+          where: { id },
+          data: updateData,
+          include: {
+            booking: { select: { id: true, reference: true, title: true, preferredDate: true, locationName: true } },
+            assignedStaff: { select: { id: true, fullName: true, email: true, phone: true } },
+            createdBy: { select: { id: true, fullName: true } },
+            incidentReports: {
+              include: {
+                reportedBy: { select: { id: true, fullName: true } }
+              }
             }
           }
+        });
+
+        if (assignmentChanged) {
+          await tx.auditLog.create({
+            data: {
+              actorId: req.user.id,
+              action: isReassignment ? 'STAFF_TASK_REASSIGNED' : 'STAFF_TASK_ASSIGNED',
+              entity: 'STAFF_TASK_ASSIGNMENT',
+              entityId: id,
+              priorState: {
+                assignedStaffId: existingTask.assignedStaffId,
+                employeeName: existingTask.assignedStaff?.fullName || null
+              },
+              newState: {
+                assignedStaffId: targetAssignee?.id || null,
+                employeeName: targetAssignee?.fullName || null
+              },
+              reason: isReassignment ? reassignmentReason : (reassignmentReason || `Assigned by ${req.user.fullName}`),
+              ipAddress: req.ip
+            }
+          });
+
+          if (targetAssignee && targetAssignee.id !== req.user.id) {
+            await tx.notification.create({
+              data: {
+                recipientId: targetAssignee.id,
+                title: isReassignment ? 'Task Reassigned to You' : 'Task Assigned to You',
+                message: `Task "${updatedTask.title}" was assigned to you${isReassignment ? `. Reason: ${reassignmentReason}` : ''}.`,
+                type: 'TASK',
+                link: '/company/tasks'
+              }
+            });
+          }
         }
+
+        return updatedTask;
       });
 
       return sendSuccess(res, 200, 'Task updated successfully.', { task });
@@ -769,6 +984,17 @@ class OperationsController {
       const { id } = req.params;
       if (req.user.role === 'STAFF') {
         throw new AppError('Access denied: Staff members cannot delete tasks.', 403);
+      }
+      const task = await prisma.staffTask.findUnique({
+        where: { id },
+        select: { booking: { select: { branchId: true } } }
+      });
+      if (!task) throw new AppError('Task not found.', 404);
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || task.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this task belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
       }
       await prisma.staffTask.delete({ where: { id } });
       return sendSuccess(res, 200, 'Task deleted successfully.');
@@ -793,14 +1019,20 @@ class OperationsController {
       const task = await prisma.staffTask.findUnique({
         where: { id },
         include: {
-          booking: { select: { id: true, reference: true, title: true, assignedCoordinatorId: true } }
+          booking: { select: { id: true, reference: true, title: true, branchId: true, assignedCoordinatorId: true } }
         }
       });
       if (!task) {
         throw new AppError('Task not found.', 404);
       }
+      if (
+        req.user.role !== ROLES.ADMIN_DIRECTOR &&
+        (!req.user.branchId || task.booking.branchId !== req.user.branchId)
+      ) {
+        throw new AppError('Access denied: this task belongs to another branch.', 403, null, 'BRANCH_FORBIDDEN');
+      }
 
-      if (req.user.role === 'STAFF' && task.assignedStaffId && task.assignedStaffId !== req.user.id) {
+      if (req.user.role === ROLES.STAFF && task.assignedStaffId !== req.user.id) {
         throw new AppError('Access denied: You can only report issues on tasks assigned to you.', 403);
       }
 
@@ -862,14 +1094,17 @@ class OperationsController {
 
   /**
    * GET /api/operations/staff/my-events
-   * Returns events where the authenticated staff member has an assignment
+   * Returns bookings assigned by event duty or staff-assigned task
    */
   static async getMyEvents(req, res, next) {
     try {
       const staffId = req.user.id;
 
       const assignments = await prisma.staffAssignment.findMany({
-        where: { staffId },
+        where: {
+          staffId,
+          booking: req.user.branchId ? { branchId: req.user.branchId } : { branchId: null }
+        },
         include: {
           booking: {
             select: {
@@ -898,30 +1133,78 @@ class OperationsController {
         orderBy: { startTime: 'asc' }
       });
 
-      // Related staff tasks for these events
-      const bookingIds = assignments.map((a) => a.bookingId);
       const staffTasks = await prisma.staffTask.findMany({
         where: {
-          bookingId: { in: bookingIds },
-          assignedStaffId: staffId
+          assignedStaffId: staffId,
+          booking: req.user.branchId ? { branchId: req.user.branchId } : { branchId: null }
+        },
+        include: {
+          booking: {
+            select: {
+              id: true,
+              reference: true,
+              title: true,
+              eventType: true,
+              preferredDate: true,
+              startTime: true,
+              endTime: true,
+              locationName: true,
+              locationAddress: true,
+              city: true,
+              status: true,
+              eventStatus: true,
+              assignedCoordinator: {
+                select: { id: true, fullName: true, phone: true, email: true }
+              },
+              milestones: {
+                select: { id: true, title: true, targetDate: true, isCompleted: true, order: true },
+                orderBy: { order: 'asc' }
+              }
+            }
+          }
         },
         orderBy: { dueDate: 'asc' }
       });
 
-      const events = assignments.map((a) => {
-        const relatedTasks = staffTasks.filter((t) => t.bookingId === a.bookingId);
-        return {
-          id: a.id,
-          assignmentId: a.id,
-          role: a.role,
-          assignmentStartTime: a.startTime,
-          assignmentEndTime: a.endTime,
-          assignmentLocation: a.location,
-          assignmentStatus: a.status,
-          booking: a.booking,
-          tasks: relatedTasks
+      const eventByBookingId = new Map(assignments.map((assignment) => [
+        assignment.bookingId,
+        {
+          id: assignment.id,
+          assignmentId: assignment.id,
+          role: assignment.role,
+          assignmentStartTime: assignment.startTime,
+          assignmentEndTime: assignment.endTime,
+          assignmentLocation: assignment.location,
+          assignmentStatus: assignment.status,
+          booking: assignment.booking,
+          tasks: []
+        }
+      ]));
+      for (const task of staffTasks) {
+        const existingEvent = eventByBookingId.get(task.bookingId);
+        if (existingEvent) {
+          existingEvent.tasks.push(task);
+          continue;
+        }
+        if (!task.booking) continue;
+        if (!isEligibleTaskBooking(task.booking)) continue;
+        const taskEvent = eventByBookingId.get(task.booking.id) || {
+          id: `task-booking-${task.booking.id}`,
+          role: 'Task Assignment',
+          assignmentStartTime: task.booking.preferredDate,
+          assignmentEndTime: null,
+          assignmentLocation: task.booking.locationName,
+          assignmentStatus: 'TASK_ASSIGNED',
+          booking: task.booking,
+          tasks: []
         };
-      });
+        taskEvent.tasks.push(task);
+        eventByBookingId.set(task.booking.id, taskEvent);
+      }
+
+      const events = Array.from(eventByBookingId.values())
+        .sort((a, b) => new Date(a.assignmentStartTime || a.booking?.preferredDate) -
+          new Date(b.assignmentStartTime || b.booking?.preferredDate));
 
       return sendSuccess(res, 200, 'Assigned staff events retrieved.', {
         count: events.length,
@@ -1405,6 +1688,8 @@ class OperationsController {
           phone: true,
           role: true,
           status: true,
+          branchId: true,
+          branch: { select: { name: true } },
           lastLogin: true,
           staffProfile: true,
           _count: {

@@ -6,16 +6,18 @@ class PaymentController {
   /**
    * GET /api/payments/context/:bookingId
    * Retrieves full payment context: contract amounts, verified payments, remaining balance,
-   * amount due now, and Chapa test mode status.
+   * due installment, active attempts, and completion eligibility.
    */
   static async getPaymentContext(req, res, next) {
     try {
       const { bookingId } = req.params;
       const customerId = req.user.role === ROLES.CUSTOMER ? req.user.id : null;
+      const coordinatorId = req.user.role === ROLES.COORDINATOR ? req.user.id : null;
 
       const context = await ChapaService.getPaymentContext({
         bookingId,
-        customerId
+        customerId,
+        coordinatorId
       });
 
       return sendSuccess(res, 200, 'Payment context retrieved successfully.', context);
@@ -26,12 +28,12 @@ class PaymentController {
 
   /**
    * POST /api/payments/chapa/initialize
-   * Initiates a Chapa TEST MODE checkout session.
-   * Strictly computes amount on server and returns the hosted checkout URL.
+   * Initiates a Chapa checkout session for the eligible installment.
+   * Validates customer-selected amount against the server-calculated installment due.
    */
   static async initializeChapaPayment(req, res, next) {
     try {
-      const { bookingId, paymentType = 'INITIAL_50_PERCENT' } = req.body;
+      const { bookingId, paymentType = 'INITIAL_50_PERCENT', amount } = req.body;
 
       if (!bookingId) {
         throw new AppError('bookingId is required to initialize payment.', 400);
@@ -43,6 +45,7 @@ class PaymentController {
         bookingId,
         customerId: req.user.id,
         paymentType,
+        amount,
         ipAddress: typeof clientIp === 'string' ? clientIp.split(',')[0].trim() : clientIp
       });
 
@@ -54,9 +57,8 @@ class PaymentController {
 
   /**
    * GET /api/payments/chapa/verify/:txRef
-   * Verifies the Chapa test payment with Chapa's servers.
-   * Enforces exact data matching, updates status to VERIFIED (environment: TEST),
-   * and issues a test receipt.
+   * Verifies the Chapa transaction server-side and records it for Finance review.
+   * Gateway confirmation alone never marks a payment as approved or issues a receipt.
    */
   static async verifyChapaPayment(req, res, next) {
     try {
@@ -70,7 +72,8 @@ class PaymentController {
 
       const result = await ChapaService.verifyTestTransaction({
         txRef,
-        customerId
+        customerId,
+        actorId: req.user.id
       });
 
       return sendSuccess(res, 200, result.message, result);

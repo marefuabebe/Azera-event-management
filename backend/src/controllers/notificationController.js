@@ -1,12 +1,15 @@
 const { prisma } = require('../config/prisma');
 const { sendSuccess, AppError } = require('../utils/response');
 const logger = require('../utils/logger');
+const { ROLES } = require('../config/roles');
 
 class NotificationController {
   /**
    * Helper: Ensure default notifications exist for user matching the design
    */
-  static async ensureDefaultNotifications(userId) {
+  static async ensureDefaultNotifications(userId, role) {
+    if (role !== ROLES.CUSTOMER) return;
+
     try {
       const count = await prisma.notification.count({
         where: { recipientId: userId }
@@ -79,9 +82,14 @@ class NotificationController {
       const userId = req.user.id;
       const { status } = req.query; // 'unread' | 'read' | undefined
 
-      await NotificationController.ensureDefaultNotifications(userId);
+      await NotificationController.ensureDefaultNotifications(userId, req.user.role);
 
-      const whereClause = { recipientId: userId };
+      const notificationScope = { recipientId: userId };
+      if (req.user.role === ROLES.STAFF) {
+        notificationScope.type = { not: { startsWith: 'CONTRACT' } };
+      }
+
+      const whereClause = { ...notificationScope };
       if (status === 'unread') whereClause.isRead = false;
       if (status === 'read') whereClause.isRead = true;
 
@@ -90,9 +98,9 @@ class NotificationController {
           where: whereClause,
           orderBy: { createdAt: 'desc' }
         }),
-        prisma.notification.count({ where: { recipientId: userId } }),
-        prisma.notification.count({ where: { recipientId: userId, isRead: false } }),
-        prisma.notification.count({ where: { recipientId: userId, isRead: true } })
+        prisma.notification.count({ where: notificationScope }),
+        prisma.notification.count({ where: { ...notificationScope, isRead: false } }),
+        prisma.notification.count({ where: { ...notificationScope, isRead: true } })
       ]);
 
       const cleanedNotifications = notifications.map(n => ({
