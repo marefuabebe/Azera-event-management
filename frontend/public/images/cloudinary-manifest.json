@@ -1,0 +1,245 @@
+{
+  "bts-chef.jpg": {
+    "publicId": "azera/bts-chef",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995330/azera/bts-chef.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995330/azera/bts-chef.jpg",
+    "format": "jpg",
+    "width": 100,
+    "height": 72,
+    "bytes": 4282
+  },
+  "bts-florist.jpg": {
+    "publicId": "azera/bts-florist",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995331/azera/bts-florist.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995331/azera/bts-florist.jpg",
+    "format": "jpg",
+    "width": 207,
+    "height": 148,
+    "bytes": 17081
+  },
+  "bts-hall.jpg": {
+    "publicId": "azera/bts-hall",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995332/azera/bts-hall.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995332/azera/bts-hall.jpg",
+    "format": "jpg",
+    "width": 100,
+    "height": 68,
+    "bytes": 4392
+  },
+  "cta-ballroom-arch.jpg": {
+    "publicId": "azera/cta-ballroom-arch",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995332/azera/cta-ballroom-arch.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995332/azera/cta-ballroom-arch.jpg",
+    "format": "jpg",
+    "width": 310,
+    "height": 98,
+    "bytes": 15411
+  },
+  "Elegant Ethiopian Birthday Celebration.png": {
+    "publicId": "azera/elegant-ethiopian-birthday-celebration",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995337/azera/elegant-ethiopian-birthday-celebration.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995337/azera/elegant-ethiopian-birthday-celebration.png",
+    "format": "png",
+    "width": 1672,
+    "height": 941,
+    "bytes": 2068887
+  },
+  "Ethiopian Wedding Couple in Bloom.png": {
+    "publicId": "azera/ethiopian-wedding-couple-in-bloom",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995342/azera/ethiopian-wedding-couple-in-bloom.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995342/azera/ethiopian-wedding-couple-in-bloom.png",
+    "format": "png",
+    "width": 1672,
+    "height": 941,
+    "bytes": 1999341
+  },
+  "featured-birthday.jpg": {
+    "publicId": "azera/featured-birthday",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995342/azera/featured-birthday.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995342/azera/featured-birthday.jpg",
+    "format": "jpg",
+    "width": 151,
+    "height": 115,
+    "bytes": 8509
+  },
+  "featured-graduation.jpg": {
+    "publicId": "azera/featured-graduation",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995343/azera/featured-graduation.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995343/azera/featured-graduation.jpg",
+    "format": "jpg",
+    "width": 151,
+    "height": 115,
+    "bytes": 7805
+  },
+  "featured-shimglina.jpg": {
+    "publicId": "azera/featured-shimglina",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995344/azera/featured-shimglina.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995344/azera/featured-shimglina.jpg",
+    "format": "jpg",
+    "width": 151,
+    "height": 115,
+    "bytes": 9192
+  },
+  "featured-wedding.jpg": {
+    "publicId": "azera/featured-wedding",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995344/azera/featured-wedding.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995344/azera/featured-wedding.jpg",
+    "format": "jpg",
+    "width": 151,
+    "height": 115,
+    "bytes": 9056
+  },
+  "gallery-hero-centerpiece-blend.png": {
+    "publicId": "azera/gallery-hero-centerpiece-blend",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995345/azera/gallery-hero-centerpiece-blend.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995345/azera/gallery-hero-centerpiece-blend.png",
+    "format": "png",
+    "width": 644,
+    "height": 311,
+    "bytes": 556757
+  },
+  "gallery-hero-centerpiece.png": {
+    "publicId": "azera/gallery-hero-centerpiece",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995346/azera/gallery-hero-centerpiece.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995346/azera/gallery-hero-centerpiece.png",
+    "format": "png",
+    "width": 644,
+    "height": 311,
+    "bytes": 488539
+  },
+  "hero-wedding-blend.png": {
+    "publicId": "azera/hero-wedding-blend",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995348/azera/hero-wedding-blend.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995348/azera/hero-wedding-blend.png",
+    "format": "png",
+    "width": 682,
+    "height": 1024,
+    "bytes": 1174312
+  },
+  "hero-wedding-cropped.jpg": {
+    "publicId": "azera/hero-wedding-cropped",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995349/azera/hero-wedding-cropped.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995349/azera/hero-wedding-cropped.jpg",
+    "format": "jpg",
+    "width": 996,
+    "height": 672,
+    "bytes": 283975
+  },
+  "hero-wedding-flipped.jpg": {
+    "publicId": "azera/hero-wedding-flipped",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995350/azera/hero-wedding-flipped.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995350/azera/hero-wedding-flipped.jpg",
+    "format": "jpg",
+    "width": 996,
+    "height": 672,
+    "bytes": 285116
+  },
+  "hero-wedding.jpg": {
+    "publicId": "azera/hero-wedding",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995351/azera/hero-wedding.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995351/azera/hero-wedding.jpg",
+    "format": "jpg",
+    "width": 682,
+    "height": 1024,
+    "bytes": 355474
+  },
+  "moments-arch.jpg": {
+    "publicId": "azera/moments-arch",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995352/azera/moments-arch.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995352/azera/moments-arch.jpg",
+    "format": "jpg",
+    "width": 122,
+    "height": 148,
+    "bytes": 10154
+  },
+  "moments-cake.jpg": {
+    "publicId": "azera/moments-cake",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995352/azera/moments-cake.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995352/azera/moments-cake.jpg",
+    "format": "jpg",
+    "width": 128,
+    "height": 71,
+    "bytes": 4835
+  },
+  "moments-chairs.jpg": {
+    "publicId": "azera/moments-chairs",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995353/azera/moments-chairs.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995353/azera/moments-chairs.jpg",
+    "format": "jpg",
+    "width": 122,
+    "height": 71,
+    "bytes": 5132
+  },
+  "moments-fireworks.jpg": {
+    "publicId": "azera/moments-fireworks",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995354/azera/moments-fireworks.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995354/azera/moments-fireworks.jpg",
+    "format": "jpg",
+    "width": 122,
+    "height": 148,
+    "bytes": 9717
+  },
+  "moments-purple-ballroom.jpg": {
+    "publicId": "azera/moments-purple-ballroom",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995355/azera/moments-purple-ballroom.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995355/azera/moments-purple-ballroom.jpg",
+    "format": "jpg",
+    "width": 118,
+    "height": 148,
+    "bytes": 9036
+  },
+  "moments-roses.jpg": {
+    "publicId": "azera/moments-roses",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995356/azera/moments-roses.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995356/azera/moments-roses.jpg",
+    "format": "jpg",
+    "width": 122,
+    "height": 70,
+    "bytes": 5760
+  },
+  "moments-table.jpg": {
+    "publicId": "azera/moments-table",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995356/azera/moments-table.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995356/azera/moments-table.jpg",
+    "format": "jpg",
+    "width": 128,
+    "height": 70,
+    "bytes": 5772
+  },
+  "our-events-hero.jpg": {
+    "publicId": "azera/our-events-hero",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995357/azera/our-events-hero.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995357/azera/our-events-hero.jpg",
+    "format": "jpg",
+    "width": 1024,
+    "height": 576,
+    "bytes": 276186
+  },
+  "service-birthday.jpg": {
+    "publicId": "azera/service-birthday",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995359/azera/service-birthday.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995359/azera/service-birthday.jpg",
+    "format": "jpg",
+    "width": 1024,
+    "height": 1024,
+    "bytes": 795270
+  },
+  "service-shimglina.jpg": {
+    "publicId": "azera/service-shimglina",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995361/azera/service-shimglina.jpg",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995361/azera/service-shimglina.jpg",
+    "format": "jpg",
+    "width": 1024,
+    "height": 1024,
+    "bytes": 981748
+  },
+  "hero.png": {
+    "publicId": "azera/hero-asset",
+    "secureUrl": "https://res.cloudinary.com/onk8nec9/image/upload/v1794995361/azera/hero-asset.png",
+    "url": "http://res.cloudinary.com/onk8nec9/image/upload/v1794995361/azera/hero-asset.png",
+    "format": "png",
+    "width": 343,
+    "height": 361,
+    "bytes": 13057
+  }
+}
